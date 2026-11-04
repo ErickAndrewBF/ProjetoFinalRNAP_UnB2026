@@ -1,0 +1,8 @@
+env/
+data/
+outputs/
+__pycache__/
+*.py[cod]
+papers/
+cline_docs/
+referencias_codigo/
