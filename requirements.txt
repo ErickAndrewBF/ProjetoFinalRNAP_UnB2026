@@ -1,0 +1,21 @@
+# ---------------------------------------------------------------------------
+# Proyecto Final RNAP - UnB 2026
+# Fase 1: carga de datos (ImageFolder) y muestreo balanceado FG-CCDB
+# Instalación:  env/bin/pip install -r requirements.txt
+# ---------------------------------------------------------------------------
+
+# Núcleo de la Fase 1
+torch==2.6.0
+torchvision==0.21.0
+
+# Fase 2 (backbone ViT / Módulo 2): se listan desde ya para fijar versiones
+timm==1.0.12
+einops==0.8.0
+
+# Utilidades de datos y análisis
+numpy>=1.26,<3
+scikit-learn>=1.4
+Pillow>=10.0
+
+# Opcional: curvas y visualización (matriz de confusión, t-SNE, etc.)
+matplotlib>=3.8
