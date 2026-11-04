@@ -19,3 +19,6 @@ Pillow>=10.0
 
 # Opcional: curvas y visualización (matriz de confusión, t-SNE, etc.)
 matplotlib>=3.8
+
+# Opcional: registro de escalares de la Fase 4 (--tensorboard)
+# tensorboard>=2.14

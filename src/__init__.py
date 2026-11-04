@@ -11,16 +11,21 @@ Fase 3: implementada en :mod:`src.comparator` (red comparadora ``S`` CrossViT:
 backbone Jumbo compartido y congelado + cross-attention bidireccional + cabeza
 ``same``/``different``). Ver ``cline_docs/plan_fase3.md``.
 
-Los nombres de :mod:`src.dataset`, :mod:`src.models` y :mod:`src.comparator` se
-re-exportan de forma perezosa (PEP 562) para que importar ``src`` no arrastre
-``torch`` (útil para utilidades ligeras) y para que ``python -m src.dataset`` /
-``python -m src.models`` / ``python -m src.comparator`` no re-importen el módulo.
+Fase 4: implementada en :mod:`src.trainer` (pérdida, AdamW con dos grupos,
+warmup + coseno, ``Trainer`` con métricas por clase ``af``/``cc`` y
+checkpoints ``best.pt``/``last.pt``). Ver ``cline_docs/plan_fase4.md``.
+
+Los nombres de :mod:`src.dataset`, :mod:`src.models`, :mod:`src.comparator` y
+:mod:`src.trainer` se re-exportan de forma perezosa (PEP 562) para que importar
+``src`` no arrastre ``torch`` (útil para utilidades ligeras) y para que
+``python -m src.dataset`` / ``python -m src.models`` /
+``python -m src.comparator`` / ``python -m src.trainer`` no re-importen el módulo.
 """
 
 from importlib import import_module
 from typing import Any, Dict, List, Tuple
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 #: Nombres públicos re-exportados desde :mod:`src.dataset`.
 _DATASET_API = (
@@ -69,14 +74,38 @@ _COMPARATOR_API: Tuple[str, ...] = (
     "build_comparator",
 )
 
+#: Nombres públicos re-exportados desde :mod:`src.trainer`.
+_TRAINER_API: Tuple[str, ...] = (
+    "AverageMeter",
+    "LinearWarmupCosineAnnealingLR",
+    "TrainConfig",
+    "Trainer",
+    "build_optimizer",
+    "build_scheduler",
+    "compute_metrics",
+    "infer_monitor_mode",
+    "load_checkpoint",
+    "monitor_key",
+    "resolve_device",
+    "save_checkpoint",
+    "set_seed",
+)
+
 #: Mapa ``módulo -> nombres`` usado por :func:`__getattr__`.
 _LAZY_API: Dict[str, Tuple[str, ...]] = {
     "dataset": _DATASET_API,
     "models": _MODEL_API,
     "comparator": _COMPARATOR_API,
+    "trainer": _TRAINER_API,
 }
 
-__all__ = [*_DATASET_API, *_MODEL_API, *_COMPARATOR_API, "__version__"]
+__all__ = [
+    *_DATASET_API,
+    *_MODEL_API,
+    *_COMPARATOR_API,
+    *_TRAINER_API,
+    "__version__",
+]
 
 
 def __getattr__(name: str) -> Any:
