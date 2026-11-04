@@ -21,4 +21,4 @@ Pillow>=10.0
 matplotlib>=3.8
 
 # Opcional: registro de escalares de la Fase 4 (--tensorboard)
-# tensorboard>=2.14
+tensorboard>=2.14
