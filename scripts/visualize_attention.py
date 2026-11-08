@@ -1305,8 +1305,8 @@ def visualize_pair(
         int(comparator.backbone.grid_size[1]),
     )
     H12, H21 = cross_attention_heatmaps(attn_maps, jumbo_tokens, grid)
-    heat_12 = upsample_heatmap(H12).numpy()
-    heat_21 = upsample_heatmap(H21).numpy()
+    heat_12 = upsample_heatmap(H12).cpu().numpy()
+    heat_21 = upsample_heatmap(H21).cpu().numpy()
 
     display1 = denormalize_image(image1)
     display2 = denormalize_image(image2)

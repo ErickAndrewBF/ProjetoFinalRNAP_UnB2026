@@ -1,5 +1,6 @@
 env/
 data/
+outputs_*/
 outputs/
 __pycache__/
 *.py[cod]
