@@ -1,4 +1,4 @@
-"""Entrenamiento del clasificador Jumbo (Fase 4).
+"""Entrenamiento del clasificador (Fase 4) con backbones alternativos (Fase 9).
 
 Orquesta el ciclo completo descrito en ``cline_docs/plan_fase4.md`` (sección 4):
 carga los ``DataLoader`` con el muestreo FG-CCDB de la Fase 1, construye el
@@ -33,8 +33,23 @@ Uso
     # reanudar desde un checkpoint
     env/bin/python scripts/train_classifier.py --epochs 10 \\
         --resume outputs/train_classifier/<run>/checkpoints/last.pt
+
+    # backbone timm preentrenado en ImageNet (Fase 9)
+    env/bin/python scripts/train_classifier.py --arch vit_tiny --pretrained \\
+        --lr 1e-4 --sampler-mode class --output-dir outputs/vit_tiny
+
 Con ``--resume``, ``--epochs`` cuenta épocas **nuevas** (se suman a las ya
 completadas) y el coseno se reconstruye para cubrir el total del run.
+
+Backbones alternativos (Fase 9)
+-------------------------------
+``--arch`` acepta ``jumbo`` (por defecto, :class:`src.models.Jumbo`) o cualquier
+alias de :data:`src.models.VALID_ARCHS` (``vit_tiny``, ``vit_small``,
+``vit_base``): estos se envuelven en :class:`src.models.TimmViTWrapper`, que
+expone la misma API estructural (``.J == 1``, ``.embed_dim``, ``.grid_size``,
+``forward_features``) y por tanto funciona con el mismo :class:`src.trainer.Trainer`.
+Con ``--pretrained`` se cargan los pesos ImageNet-1k del Hub; ``--size`` y
+``--pretrained-path`` sólo aplican a ``--arch jumbo``.
 
 
 
@@ -65,7 +80,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from src import __version__  # noqa: E402
 from src.dataset import get_dataloaders  # noqa: E402
-from src.models import JUMBO_CONFIGS, NUM_CLASSES, build_jumbo  # noqa: E402
+from src.models import (  # noqa: E402
+    JUMBO_CONFIGS,
+    NUM_CLASSES,
+    VALID_ARCHS,
+    build_model,
+)
 from src.trainer import (  # noqa: E402
     VALID_MONITOR_MODES,
     VALID_SCHEDULERS,
@@ -109,8 +129,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     data.add_argument(
         "--sampler-mode",
         default="fgccdb",
-        choices=("none", "class", "group", "fgccdb"),
-        help="Estrategia de muestreo del split de entrenamiento.",
+        choices=("none", "class", "group", "fgccdb", "fgccdb_session", "mst"),
+        help=(
+            "Estrategia de muestreo del split de entrenamiento ('fgccdb' / "
+            "'fgccdb_session' = FG-CCDB por sesión; 'mst' = FG-CCDB sobre modos "
+            "descubiertos, agnóstico al dominio)."
+        ),
     )
     data.add_argument(
         "--pin-memory",
@@ -121,16 +145,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     model = parser.add_argument_group("modelo")
     model.add_argument(
+        "--arch",
+        default="jumbo",
+        choices=list(VALID_ARCHS),
+        help=(
+            "Arquitectura: 'jumbo' (ViT con Jumbo Tokens) o un backbone de timm "
+            "('vit_tiny', 'vit_small', 'vit_base')."
+        ),
+    )
+    model.add_argument(
         "--size",
         default="base",
         choices=sorted(JUMBO_CONFIGS),
-        help="Tamaño Jumbo a entrenar.",
+        help="Tamaño Jumbo a entrenar (se ignora con backbones timm).",
     )
     model.add_argument("--num-classes", type=int, default=NUM_CLASSES)
     model.add_argument(
+        "--pretrained",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Backbones timm: carga los pesos ImageNet-1k del Hub "
+            "(desactivar con --no-pretrained)."
+        ),
+    )
+    model.add_argument(
         "--pretrained-path",
         default=None,
-        help="Checkpoint ImageNet opcional (se carga todo menos la cabeza).",
+        help=(
+            "Sólo --arch jumbo: checkpoint ImageNet opcional (se carga todo "
+            "menos la cabeza)."
+        ),
     )
     model.add_argument(
         "--device",
@@ -328,11 +373,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verbose=True,
     )
 
-    model = build_jumbo(
-        size=args.size,
+    arch = str(args.arch).lower()
+    if arch != "jumbo" and args.pretrained_path is not None:
+        LOGGER.error(
+            "--pretrained-path sólo se admite con --arch jumbo (checkpoints "
+            "Jumbo); para backbones timm use --pretrained."
+        )
+        return 2
+    if arch != "jumbo" and args.size != "base":
+        LOGGER.warning(
+            "--size %s ignorado: sólo aplica a --arch jumbo (se entrena '%s').",
+            args.size,
+            arch,
+        )
+
+    model = build_model(
+        arch=arch,
         num_classes=args.num_classes,
+        size=args.size,
+        pretrained=args.pretrained,
         pretrained_path=args.pretrained_path,
         device=device,
+    )
+    LOGGER.info(
+        "Modelo: arch=%s | clase=%s | J=%s | embed_dim=%s | grid_size=%s | %d "
+        "parámetros entrenables",
+        arch,
+        type(model).__name__,
+        getattr(model, "J", "?"),
+        getattr(model, "embed_dim", "?"),
+        getattr(model, "grid_size", "?"),
+        sum(param.numel() for param in model.parameters() if param.requires_grad),
     )
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     optimizer = build_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)

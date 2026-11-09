@@ -39,6 +39,19 @@ Convenciones
 * La escala absoluta de los pesos es irrelevante para ``WeightedRandomSampler``
   (sólo importan las proporciones relativas), por eso no se normalizan.
 
+Generalización multiclase y datasets externos (Fase 9)
+-----------------------------------------------------
+* :func:`parse_session` es **tolerante a fallos**: si el nombre de archivo no
+  contiene el patrón ``_s<numero>_`` se asume la sesión ``1`` por defecto. Así
+  los datasets planos (CUB-200, Cars-196, cualquier ``ImageFolder`` sin
+  metadatos) funcionan sin tocar el código: ``sessions == [1]``,
+  ``n_sessions == 1`` y la matriz ``G`` pasa a tener una sola fila.
+* El modo de muestreo ``"mst"`` (alias ``"fgccdb_mst"``) aplica la forma cerrada
+  de FG-CCDB sobre los *modos* descubiertos de forma no supervisada por el
+  modelo proxy (matriz dura ``M`` de FG-CCDB, sección 3.2). Sin esa matriz de
+  modos se usa la identidad (un modo por clase), que equivale a un balanceo por
+  clase y funciona igual con o sin nombres de sesión (ver :func:`mst_weights`).
+
 Uso
 ---
 ::
@@ -132,23 +145,31 @@ def build_transforms(train: bool) -> transforms.Compose:
 # --------------------------------------------------------------------------- #
 # 3. Parseo de la sesión a partir del nombre de archivo
 # --------------------------------------------------------------------------- #
-def parse_session(path: str) -> int:
+def parse_session(path: str, default: int = 1) -> int:
     """Extrae el número de sesión (``s{1,2,3}``) del nombre de un archivo.
 
     Parameters
     ----------
     path:
         Ruta completa o nombre de archivo, p. ej. ``data/processed/train/cc/cc_s2_007.jpg``.
+    default:
+        Sesión asignada cuando el nombre **no** contiene el patrón
+        ``_s<digitos>_`` (``1`` por defecto).
 
     Returns
     -------
     int
-        Número de sesión (1-based, tal como aparece en el nombre).
+        Número de sesión (1-based, tal como aparece en el nombre) o ``default``
+        si el patrón no está presente.
 
-    Raises
-    ------
-    ValueError
-        Si el nombre no contiene el patrón ``_s<digitos>_``.
+    Notes
+    -----
+    **Fase 9: parseo tolerante a fallos.** Los datasets estándar o externos
+    (CUB-200, Cars-196, cualquier ``ImageFolder`` plano) no codifican la sesión
+    en el nombre del archivo. En ese caso se devuelve ``default`` (``1``) para
+    todas las muestras, con lo que ``sessions == [1]``, ``n_sessions == 1`` y
+    la matriz ``G`` de FG-CCDB degenera en una única fila: los pesos pasan a ser
+    agnósticos a la sesión sin romper la tubería de la Fase 1.
 
     Examples
     --------
@@ -156,15 +177,13 @@ def parse_session(path: str) -> int:
     1
     >>> parse_session("cc_s3_052.jpg")
     3
+    >>> parse_session("CUB_200_2011/images/001.Black_footed_Albatross/x.jpg")
+    1
     """
     file_name = Path(path).name
     match = SESSION_PATTERN.search(file_name)
     if match is None:
-        raise ValueError(
-            "No se pudo extraer la sesión del nombre de archivo "
-            f"'{file_name}'. Se esperaba el patrón '_s<numero>_' "
-            "(p. ej. 'af_s2_001.jpg')."
-        )
+        return int(default)
     return int(match.group(1))
 
 
@@ -370,17 +389,42 @@ def fgccdb_group_matrix(ds: TephritidaeDataset) -> np.ndarray:
     return ds.group_matrix.astype(np.float64)
 
 
+def _fgccdb_weight_matrix(group: np.ndarray) -> np.ndarray:
+    """Forma cerrada ``w[m, c] = N_m / G[m, c] ** 2`` de FG-CCDB.
+
+    Reproduce literalmente ``group_weight_specific_v4_good``
+    (``referencias_codigo/FG_CCDB/show_tsne.py``) para una matriz de conteos
+    ``G`` de forma ``(n_filas, n_clases)`` (filas = sesión o modo descubierto)::
+
+        N_m    = group.sum(axis=1, keepdims=True)            # N_m por fila
+        prob   = N_m / (group + 1e-5) * (group > 0)          # N_m / G
+        weight = prob / (group + 1e-5) * (group > 0)         # N_m / G**2
+
+    Las celdas vacías (``G == 0``) quedan en ``0`` por la máscara ``(G > 0)``.
+
+    Parameters
+    ----------
+    group:
+        Matriz de conteos ``G`` (n filas x C columnas), ``G[m, c] >= 0``.
+
+    Returns
+    -------
+    numpy.ndarray, shape (n_filas, C)
+        Pesos ``w[m, c]`` en ``float64``.
+    """
+    group = np.asarray(group, dtype=np.float64)
+    active = group > 0
+    n_per_row = group.sum(axis=1, keepdims=True)  # N_m (fila = sesión o modo)
+
+    prob = n_per_row / (group + WEIGHT_EPS) * active
+    return prob / (group + WEIGHT_EPS) * active
+
+
 def fgccdb_group_weight_matrix(ds: TephritidaeDataset) -> np.ndarray:
     """Pesos por grupo fino ``w[s, c] = N_s / G[s, c] ** 2`` (FG-CCDB).
 
-    Reproduce literalmente ``group_weight_specific_v4_good``
-    (``referencias_codigo/FG_CCDB/show_tsne.py``)::
-
-        N_m    = group.sum(dim=1, keepdim=True)              # N_s por sesión
-        prob   = N_m / (group + 1e-5) * (group > 0)          # N_s / G
-        weight = prob / (group + 1e-5) * (group > 0)         # N_s / G**2
-
-    Las celdas vacías (``G == 0``) quedan en ``0`` por la máscara ``(G > 0)``.
+    Aplica :func:`_fgccdb_weight_matrix` a la matriz ``G`` de sesiones x clases
+    (``referencias_codigo/FG_CCDB/show_tsne.py``, ``group_weight_specific_v4_good``).
 
     Returns
     -------
@@ -388,13 +432,7 @@ def fgccdb_group_weight_matrix(ds: TephritidaeDataset) -> np.ndarray:
         ``w[s, c]``; las filas corresponden a ``ds.sessions`` y las columnas a
         ``ds.classes``.
     """
-    group = fgccdb_group_matrix(ds)
-    active = group > 0
-    n_per_session = group.sum(axis=1, keepdims=True)  # N_s (fila = sesión)
-
-    prob = n_per_session / (group + WEIGHT_EPS) * active
-    weight = prob / (group + WEIGHT_EPS) * active
-    return weight
+    return _fgccdb_weight_matrix(fgccdb_group_matrix(ds))
 
 
 def fgccdb_weights(ds: TephritidaeDataset) -> np.ndarray:
@@ -412,6 +450,120 @@ def fgccdb_weights(ds: TephritidaeDataset) -> np.ndarray:
     return weight[ds.session_idx_array, ds.class_array]
 
 
+def _mst_mode_codes(
+    ds: TephritidaeDataset, mode_assignment: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Índice de *modo* (0-based) de cada muestra para el muestreo MST.
+
+    Parameters
+    ----------
+    ds:
+        Dataset del split (normalmente ``train``).
+    mode_assignment:
+        Vector ``(N,)`` con el modo descubierto por el modelo proxy para cada
+        muestra (``0 .. n_modes - 1``). Si es ``None`` se usa la **identidad**
+        (``modo = clase``): caso degenerado de FG-CCDB-MST sin modelo proxy, un
+        único modo por clase y agnóstico a la sesión.
+
+    Returns
+    -------
+    numpy.ndarray, shape (N,), dtype int64
+
+    Raises
+    ------
+    ValueError
+        Si ``mode_assignment`` no tiene ``N`` elementos, no es entero o contiene
+        índices negativos.
+    """
+    if mode_assignment is None:
+        return ds.class_array.astype(np.int64, copy=True)
+
+    codes = np.asarray(mode_assignment).reshape(-1)
+    if codes.size != ds.n_samples:
+        raise ValueError(
+            "mode_assignment debe tener una entrada por muestra "
+            f"({ds.n_samples}); se recibió {codes.size}."
+        )
+    if not np.issubdtype(codes.dtype, np.integer):
+        raise ValueError(
+            f"mode_assignment debe ser entero (índice de modo), no {codes.dtype}."
+        )
+    codes = codes.astype(np.int64, copy=False)
+    if np.any(codes < 0):
+        raise ValueError("mode_assignment no puede contener índices negativos.")
+    return codes
+
+
+def mst_group_matrix(
+    ds: TephritidaeDataset, mode_assignment: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Matriz ``G[m, c]`` de FG-CCDB-MST con forma ``(n_modes, n_classes)``.
+
+    ``G[m, c]`` es el número de muestras de la clase ``c`` cuyo *modo*
+    descubierto de forma no supervisada (sesión, iluminación, fondo, ...) es
+    ``m``: la matriz dura de conteos que el paper de FG-CCDB (sección 3.2)
+    obtiene tras filtrar al ``beta = 0.5`` las predicciones del modelo proxy. Es
+    la entrada de :func:`_fgccdb_weight_matrix`.
+
+    Parameters
+    ----------
+    ds:
+        Dataset del split (normalmente ``train``).
+    mode_assignment:
+        Modo por muestra ``(N,)``; ``None`` usa la identidad (modo = clase).
+
+    Returns
+    -------
+    numpy.ndarray, shape (n_modes, n_classes), dtype int64
+    """
+    codes = _mst_mode_codes(ds, mode_assignment)
+    n_modes = int(codes.max()) + 1 if codes.size else int(ds.n_classes)
+    matrix = np.zeros((n_modes, int(ds.n_classes)), dtype=np.int64)
+    np.add.at(matrix, (codes, ds.class_array), 1)
+    return matrix
+
+
+def mst_weights(
+    ds: TephritidaeDataset, mode_assignment: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Peso por muestra del modo ``"mst"`` (FG-CCDB sobre modos descubiertos).
+
+    Aplica la forma cerrada ``w[m, c] = N_m / G[m, c] ** 2``
+    (:func:`_fgccdb_weight_matrix`) a la matriz de modos de
+    :func:`mst_group_matrix` y evalúa el peso en el modo y la clase de cada
+    muestra.
+
+    Notes
+    -----
+    Es **agnóstico al dominio**: no necesita nombres de sesión ni anotaciones
+    humanas. Sin ``mode_assignment`` (identidad, ``modo = clase``) la matriz es
+    diagonal, ``w[c, c] = 1 / N_c`` y el resultado equivale a un balanceo por
+    clase: el mismo modo funciona en datasets planos (CUB-200) y en los archivos
+    de moscas con sesiones ``_s1_``/``_s2_``. La matriz de modos descubierta por
+    el modelo proxy se inyecta con ``mode_assignment`` cuando esté disponible.
+
+    Parameters
+    ----------
+    ds:
+        Dataset del split (normalmente ``train``).
+    mode_assignment:
+        Modo descubierto por muestra ``(N,)``; ``None`` usa la identidad.
+
+    Returns
+    -------
+    numpy.ndarray, shape (N,), dtype float64
+
+    Examples
+    --------
+    >>> w = mst_weights(ds)                      # sin modelo proxy
+    >>> w.shape == (len(ds),)
+    True
+    """
+    codes = _mst_mode_codes(ds, mode_assignment)
+    weight = _fgccdb_weight_matrix(mst_group_matrix(ds, codes))
+    return weight[codes, ds.class_array]
+
+
 #: Alias aceptados por :func:`get_sample_weights` y :func:`build_sampler`.
 _MODE_ALIASES: Dict[str, str] = {
     "none": "none",
@@ -426,10 +578,15 @@ _MODE_ALIASES: Dict[str, str] = {
     "fgccdb": "fgccdb",
     "fg-ccdb": "fgccdb",
     "fgccdb_v4_good": "fgccdb",
+    "fgccdb_session": "fgccdb",
+    "session": "fgccdb",
+    "mst": "mst",
+    "fgccdb_mst": "mst",
+    "fg-ccdb-mst": "mst",
 }
 
 #: Modos canónicos de muestreo.
-VALID_MODES: Tuple[str, ...] = ("none", "class", "group", "fgccdb")
+VALID_MODES: Tuple[str, ...] = ("none", "class", "group", "fgccdb", "mst")
 
 
 def _canonical_mode(mode: str) -> str:
@@ -449,7 +606,11 @@ def _canonical_mode(mode: str) -> str:
     return _MODE_ALIASES[key]
 
 
-def get_sample_weights(ds: TephritidaeDataset, mode: str = "fgccdb") -> np.ndarray:
+def get_sample_weights(
+    ds: TephritidaeDataset,
+    mode: str = "fgccdb",
+    mode_assignment: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """Devuelve el peso por muestra para el esquema de muestreo indicado.
 
     Parameters
@@ -461,9 +622,15 @@ def get_sample_weights(ds: TephritidaeDataset, mode: str = "fgccdb") -> np.ndarr
         * ``"class"``: ``N / class_counts`` (balance de clases).
         * ``"group"``: ``N / group_counts`` (balance de grupos finos).
         * ``"fgccdb"``: ``N_s / G[s, c] ** 2`` (FG-CCDB, variante condicional fina).
+        * ``"mst"`` (alias ``"fgccdb_mst"``): FG-CCDB sobre los modos
+          descubiertos de forma no supervisada (ver :func:`mst_weights`).
 
         Se aceptan alias en minúsculas/mayúsculas (``"FG-CCDB"``, ``"CBalance"``,
-        ``"GBalance"``, ...).
+        ``"GBalance"``, ``"FGCCDB_MST"``, ...).
+    mode_assignment:
+        Sólo para ``mode="mst"``: índice de modo descubierto por muestra ``(N,)``.
+        ``None`` (por defecto) usa la identidad (modo = clase), que equivale al
+        balanceo por clase y no requiere modelo proxy.
 
     Returns
     -------
@@ -472,7 +639,7 @@ def get_sample_weights(ds: TephritidaeDataset, mode: str = "fgccdb") -> np.ndarr
     Raises
     ------
     ValueError
-        Si ``mode`` no es válido.
+        Si ``mode`` no es válido o ``mode_assignment`` es inconsistente.
 
     Examples
     --------
@@ -488,18 +655,23 @@ def get_sample_weights(ds: TephritidaeDataset, mode: str = "fgccdb") -> np.ndarr
         return class_weights(ds)
     if canonical == "group":
         return group_weights(ds)
+    if canonical == "mst":
+        return mst_weights(ds, mode_assignment=mode_assignment)
     return fgccdb_weights(ds)
 
 
 def group_weight_report(
-    ds: TephritidaeDataset, mode: str = "fgccdb"
+    ds: TephritidaeDataset,
+    mode: str = "fgccdb",
+    mode_assignment: Optional[np.ndarray] = None,
 ) -> List[Tuple[str, int, float]]:
     """Tabla ``(grupo, conteo, peso)`` por grupo fino (logging y validación).
 
     En los modos ``"none"`` y ``"class"`` el peso es constante a nivel global o por
     clase, pero se reporta a nivel de grupo para poder comparar los cuatro grupos
     finos (``af_s1``, ``cc_s1``, ``af_s2``, ``cc_s2``) y comprobar que el grupo
-    minoritario recibe el peso mayor.
+    minoritario recibe el peso mayor. En ``"mst"`` se reporta la media del peso de
+    las muestras de cada grupo (los pesos son constantes por par modo/clase).
     """
     canonical = _canonical_mode(mode)
     counts = ds.group_counts.astype(np.float64)
@@ -511,6 +683,17 @@ def group_weight_report(
         values = np.tile(per_class, ds.n_sessions)
     elif canonical == "group":
         values = _inverse_frequency(counts, ds.n_samples, "grupo")
+    elif canonical == "mst":
+        sample_weights = mst_weights(ds, mode_assignment=mode_assignment)
+        values = np.array(
+            [
+                float(sample_weights[ds.group_array == g].mean())
+                if np.any(ds.group_array == g)
+                else 0.0
+                for g in range(ds.n_groups)
+            ],
+            dtype=np.float64,
+        )
     else:
         values = fgccdb_group_weight_matrix(ds).reshape(-1)
 
@@ -528,6 +711,7 @@ def build_sampler(
     mode: str = "fgccdb",
     num_samples: Optional[int] = None,
     replacement: bool = True,
+    mode_assignment: Optional[np.ndarray] = None,
 ) -> Optional[WeightedRandomSampler]:
     """Construye el ``WeightedRandomSampler`` para el split de entrenamiento.
 
@@ -542,11 +726,14 @@ def build_sampler(
     ds:
         Dataset del split (normalmente ``train``).
     mode:
-        ``"none"`` (devuelve ``None``), ``"class"``, ``"group"`` o ``"fgccdb"``.
+        ``"none"`` (devuelve ``None``), ``"class"``, ``"group"``, ``"fgccdb"`` o
+        ``"mst"`` (alias ``"fgccdb_mst"``).
     num_samples:
         Número de muestras por época; por defecto ``N`` (tamaño del dataset).
     replacement:
         Muestreo con reemplazo (``True``, necesario para sobremuestrear).
+    mode_assignment:
+        Sólo para ``mode="mst"``: índice de modo descubierto por muestra ``(N,)``.
 
     Returns
     -------
@@ -563,7 +750,9 @@ def build_sampler(
     if canonical == "none":
         return None
 
-    weights = get_sample_weights(ds, canonical).astype(np.float64)
+    weights = get_sample_weights(
+        ds, canonical, mode_assignment=mode_assignment
+    ).astype(np.float64)
     if not np.all(np.isfinite(weights)):
         raise ValueError("Los pesos contienen valores no finitos (NaN/inf).")
     if np.any(weights < 0):
@@ -615,7 +804,8 @@ def get_dataloaders(
     num_workers:
         Procesos de carga de datos (usar ``0`` al depurar).
     sampler_mode:
-        ``"fgccdb"`` (por defecto), ``"class"``, ``"group"`` o ``"none"``.
+        ``"fgccdb"`` (por defecto), ``"class"``, ``"group"``, ``"none"`` o
+        ``"mst"`` (alias ``"fgccdb_mst"``, FG-CCDB sobre modos descubiertos).
     pin_memory:
         ``True`` si se entrena en GPU.
     drop_last:
@@ -714,9 +904,12 @@ def get_dataloaders(
 #: Tamaños de split congelados del dataset actual (975 imágenes en total).
 EXPECTED_SPLIT_SIZES: Dict[str, int] = {"train": 680, "val": 97, "test": 198}
 
-#: Conteos por clase congelados del dataset actual.
+#: Conteos por clase congelados del dataset actual (``data/processed``).
+#: Nota (2026-11): el split de entrenamiento pasó de ``af=467``/``cc=213`` a
+#: ``af=465``/``cc=215`` tras la revisión de etiquetas; ``val`` y ``test`` no
+#: cambiaron. Si se reprocesa el dataset, actualizar estos valores.
 EXPECTED_CLASS_COUNTS: Dict[str, Dict[str, int]] = {
-    "train": {"af": 467, "cc": 213},
+    "train": {"af": 465, "cc": 215},
     "val": {"af": 76, "cc": 21},
     "test": {"af": 146, "cc": 52},
 }
@@ -802,7 +995,7 @@ def run_smoke_test(
     print(f"  matriz G (filas=sesiones, columnas=clases) =\n{train_ds.group_matrix}")
 
     print("\n=== 3. Pesos por grupo fino ===")
-    for scheme in ("class", "group", "fgccdb"):
+    for scheme in ("class", "group", "fgccdb", "mst"):
         table = ", ".join(
             f"{name}(n={count})={weight:.5f}"
             for name, count, weight in group_weight_report(train_ds, scheme)
@@ -860,6 +1053,14 @@ def run_smoke_test(
                 sampled_groups, 1.0 / train_ds.n_groups, atol=0.02
             )
             print("  OK: con 'group' el reparto es uniforme entre grupos finos.")
+        elif canonical == "mst":
+            # Sin mode_assignment los modos son la identidad (modo = clase): la
+            # matriz es diagonal y w[c, c] = 1/N_c, es decir, balance de clases.
+            np.testing.assert_allclose(sampled_classes, 0.5, atol=0.02)
+            print(
+                "  OK: 'mst' sin matriz de modos (identidad) equivale al balance "
+                "de clases, agnóstico a la sesión."
+            )
         else:
             print(
                 "  OK: el reparto coincide con los pesos N_s/G^2 "

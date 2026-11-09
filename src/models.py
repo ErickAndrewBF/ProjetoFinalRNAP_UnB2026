@@ -56,6 +56,23 @@ Uso
 Smoke-test de validación (sección 7 de ``plan_fase2.md``)::
 
     env/bin/python -m src.models --size base
+
+Backbones flexibles (Fase 9)
+----------------------------
+:class:`TimmViTWrapper` adapta cualquier ViT de :mod:`timm`
+(``vit_tiny_patch16_224``, ``vit_small_patch16_224``, ``vit_base_patch16_224``)
+a la **misma API estructural** que :class:`Jumbo`, de modo que el
+:class:`src.trainer.Trainer`, :class:`src.comparator.CrossViTComparator` y los
+scripts de XAI funcionan sin cambios::
+
+    model = build_model("vit_tiny", num_classes=2, pretrained=True)   # timm
+    model = build_model("jumbo", size="pico", num_classes=2)          # Jumbo
+    model.forward_features(torch.randn(2, 3, 224, 224)).shape         # (2, 1+196, D)
+
+Atributos garantizados por :class:`TimmViTWrapper`: ``.J == 1`` (un único token
+``[CLS]`` global), ``.embed_dim``, ``.grid_size`` y ``.forward_features()``
+(secuencia ``(B, 1 + n_parches, embed_dim)``). Los ``LayerScale`` y los
+``Jumbo Tokens`` siguen siendo exclusivos de :class:`Jumbo`.
 """
 
 from __future__ import annotations
@@ -66,11 +83,17 @@ import math
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
+import timm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 from timm.layers import DropPath, Mlp, PatchEmbed, trunc_normal_
+
+try:  # ``safetensors`` es dependencia de timm; se usa para el respaldo de pesos
+    from safetensors.torch import load_file as _safetensors_load_file
+except ImportError:  # pragma: no cover - entorno sin safetensors
+    _safetensors_load_file = None
 
 # --------------------------------------------------------------------------- #
 # 1. Constantes
@@ -908,7 +931,460 @@ def build_jumbo(
 
 
 # --------------------------------------------------------------------------- #
-# 7. Smoke-test de validación (plan_fase2.md, sección 7)
+# 7. Backbones timm (Fase 9): adaptador con la API estructural de Jumbo
+# --------------------------------------------------------------------------- #
+#: Alias de ``--arch`` -> nombre de modelo en el registro de :mod:`timm`.
+#: Todos son ViT ``224x224`` con ``patch_size=16`` (14x14 = 196 parches).
+TIMM_ARCH_ALIASES: Dict[str, str] = {
+    "vit_tiny": "vit_tiny_patch16_224",
+    "vit_tiny_patch16_224": "vit_tiny_patch16_224",
+    "vit_small": "vit_small_patch16_224",
+    "vit_small_patch16_224": "vit_small_patch16_224",
+    "vit_base": "vit_base_patch16_224",
+    "vit_base_patch16_224": "vit_base_patch16_224",
+}
+
+#: Arquitecturas aceptadas por :func:`build_model` (``--arch`` en la CLI).
+VALID_ARCHS: Tuple[str, ...] = ("jumbo",) + tuple(sorted(TIMM_ARCH_ALIASES))
+
+
+def _resolve_timm_name(arch: str) -> str:
+    """Traduce un alias de ``--arch`` al nombre canónico de :mod:`timm`.
+
+    Parameters
+    ----------
+    arch:
+        ``"vit_tiny"``, ``"vit_small"``, ``"vit_base"`` o el nombre completo de
+        timm (``"vit_tiny_patch16_224"``, ...). Sin distinción de mayúsculas.
+
+    Returns
+    -------
+    str
+        Nombre del modelo en el registro de timm.
+
+    Raises
+    ------
+    ValueError
+        Si el alias no está en :data:`TIMM_ARCH_ALIASES`.
+
+    Examples
+    --------
+    >>> _resolve_timm_name("vit_tiny")
+    'vit_tiny_patch16_224'
+    """
+    key = str(arch).strip().lower()
+    if key == "jumbo":
+        raise ValueError("'jumbo' no es un backbone timm: use :func:`build_jumbo`.")
+    if key not in TIMM_ARCH_ALIASES:
+        hint = ""
+        try:  # el modelo puede existir en timm pero no ser un ViT con [CLS]
+            if timm.is_model(key):
+                hint = (
+                    " Ese modelo existe en timm pero no es un ViT con token "
+                    "[CLS]: el adaptador exige 'patch_embed' y un único token "
+                    "prefijo (las CNN quedan para una fase posterior)."
+                )
+        except Exception:  # noqa: BLE001 - el registro de timm es opcional aquí
+            hint = ""
+        raise ValueError(
+            f"Backbone timm desconocido: {arch!r}. "
+            f"Opciones: {sorted(TIMM_ARCH_ALIASES)}.{hint}"
+        )
+    return TIMM_ARCH_ALIASES[key]
+
+
+def _download_timm_pretrained_weights(model: nn.Module, model_name: str) -> bool:
+    """Respaldo de ``pretrained=True`` sin depender del cliente ``huggingface_hub``.
+
+    ``timm`` carga los pesos ImageNet-1k a través de ``huggingface_hub``; si el
+    cliente no está instalado o su API es incompatible con la versión de timm
+    (p. ej. ``huggingface_hub`` 2.x con timm 1.0.x) ese camino lanza
+    ``RuntimeError``. Aquí se descarga el fichero publicado en el Hub
+    (``model.safetensors`` o ``pytorch_model.bin``) con
+    :func:`torch.hub.download_url_to_file` y se copian sólo los tensores con
+    nombre y forma compatibles (la cabeza ``head`` se reinicializa).
+
+    Parameters
+    ----------
+    model:
+        Modelo timm ya construido **sin** pesos preentrenados.
+    model_name:
+        Nombre canónico del modelo en timm (p. ej. ``"vit_tiny_patch16_224"``).
+
+    Returns
+    -------
+    bool
+        ``True`` si se cargaron pesos compatibles; ``False`` si no fue posible
+        (sin red, sin ``hf_hub_id`` o sin tensores compatibles).
+    """
+    try:
+        cfg = timm.get_pretrained_cfg(model_name)
+    except Exception as exc:  # noqa: BLE001 - degradar a entrenamiento desde cero
+        LOGGER.warning("Sin configuración preentrenada para '%s': %s", model_name, exc)
+        return False
+
+    hf_hub_id = getattr(cfg, "hf_hub_id", None)
+    if not hf_hub_id:
+        LOGGER.warning("'%s' no publica pesos en el Hub (hf_hub_id vacío).", model_name)
+        return False
+
+    filename = getattr(cfg, "hf_hub_filename", None) or "model.safetensors"
+    url = f"https://huggingface.co/{hf_hub_id}/resolve/main/{filename}"
+    cache = (
+        Path(torch.hub.get_dir())
+        / "checkpoints"
+        / f"{hf_hub_id.replace('/', '--')}--{filename}"
+    )
+
+    try:
+        if not cache.is_file():
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            LOGGER.info("Descargando pesos preentrenados: %s", url)
+            torch.hub.download_url_to_file(url, str(cache), progress=False)
+        if cache.suffix == ".safetensors":
+            if _safetensors_load_file is None:
+                LOGGER.warning("safetensors no instalado: no se puede leer %s.", cache)
+                return False
+            state_dict = _safetensors_load_file(str(cache), device="cpu")
+        else:
+            state_dict = torch.load(cache, map_location="cpu", weights_only=True)
+    except Exception as exc:  # noqa: BLE001 - degradar a entrenamiento desde cero
+        LOGGER.warning("No se pudieron descargar pesos preentrenados: %s", exc)
+        return False
+
+    own = model.state_dict()
+    compatible = {
+        key: value
+        for key, value in state_dict.items()
+        if key in own and tuple(own[key].shape) == tuple(value.shape)
+    }
+    if not compatible:
+        LOGGER.warning("Ningún tensor de '%s' es compatible con el modelo.", cache.name)
+        return False
+
+    incompatible = model.load_state_dict(compatible, strict=False)
+    LOGGER.info(
+        "Pesos preentrenados '%s': %d/%d tensores copiados | reinicializados=%s",
+        model_name,
+        len(compatible),
+        len(own),
+        list(incompatible.missing_keys),
+    )
+    return True
+
+
+def _create_timm_backbone(
+    model_name: str, pretrained: bool, num_classes: int
+) -> Tuple[nn.Module, bool]:
+    """Crea el backbone timm y devuelve ``(modelo, pesos_preentrenados_cargados)``.
+
+    Orden de intentos con ``pretrained=True``:
+
+    1. ``timm.create_model(..., pretrained=True)`` (camino oficial vía Hub).
+    2. Descarga directa del fichero publicado en el Hub
+       (:func:`_download_timm_pretrained_weights`), útil cuando el cliente
+       ``huggingface_hub`` no es compatible con la versión de timm instalada.
+    3. Inicialización aleatoria, avisando por ``logging`` (nunca en silencio: el
+       ``bool`` devuelto indica si realmente se cargaron pesos).
+
+    Parameters
+    ----------
+    model_name:
+        Nombre canónico de timm.
+    pretrained:
+        Si ``True``, intenta cargar los pesos ImageNet-1k.
+    num_classes:
+        Clases de la cabeza nueva (``2`` = ``af``/``cc``).
+
+    Returns
+    -------
+    tuple
+        ``(modelo, pretrained_efectivo)``.
+    """
+    if not pretrained:
+        model = timm.create_model(
+            model_name, pretrained=False, num_classes=num_classes
+        )
+        return model, False
+
+    try:
+        model = timm.create_model(model_name, pretrained=True, num_classes=num_classes)
+        LOGGER.info("Pesos ImageNet-1k de '%s' cargados vía timm/Hub.", model_name)
+        return model, True
+    except Exception as exc:  # noqa: BLE001 - se intenta el respaldo manual
+        LOGGER.warning(
+            "timm no pudo cargar los pesos de '%s' (%s: %s); se intenta la "
+            "descarga directa desde el Hub.",
+            model_name,
+            type(exc).__name__,
+            exc,
+        )
+
+    model = timm.create_model(model_name, pretrained=False, num_classes=num_classes)
+    if _download_timm_pretrained_weights(model, model_name):
+        return model, True
+
+    LOGGER.warning(
+        "Se entrena '%s' DESDE CERO (sin pesos ImageNet): revise la instalación "
+        "de 'huggingface_hub' o la conexión al Hub.",
+        model_name,
+    )
+    return model, False
+
+
+class TimmViTWrapper(nn.Module):
+    """Adaptador de ViT de :mod:`timm` con la API estructural de :class:`Jumbo`.
+
+    Envuelve un Vision Transformer estándar de ``timm``
+    (``vit_tiny_patch16_224``, ``vit_small_patch16_224``, ``vit_base_patch16_224``,
+    ...) para que exponga los mismos atributos y métodos que :class:`Jumbo` y
+    pueda usarse **sin cambios** en :class:`src.trainer.Trainer`,
+    :class:`src.comparator.CrossViTComparator` y los scripts de XAI:
+
+    =======================  =================================================
+    Atributo / método        Valor en el adaptador
+    =======================  =================================================
+    ``.J``                   ``1`` (un único token ``[CLS]`` global)
+    ``.embed_dim``           ``model.embed_dim``
+    ``.grid_size``           ``model.patch_embed.grid_size`` (``(14, 14)``)
+    ``.forward_features(x)`` secuencia ``(B, 1 + n_parches, embed_dim)``
+    ``.forward(x)``          ``logits`` ``(B, num_classes)``
+    ``.no_weight_decay()``   ``pos_embed``/``cls_token`` con prefijo ``model.``
+    =======================  =================================================
+
+    Diferencias con :class:`Jumbo`
+    ------------------------------
+    * ``J = 1``: no hay *Jumbo Tokens* ni MLP compartido, sólo el token ``[CLS]``
+      de la cabeza estándar (``global_pool="token"``).
+    * No implementa :meth:`Jumbo.get_attn` (el mapa de atención por parche sigue
+      siendo específico de Jumbo) ni :meth:`Jumbo.set_pos_embed`.
+
+    Parameters
+    ----------
+    model_name:
+        Alias de :data:`TIMM_ARCH_ALIASES` (``"vit_tiny"``, ``"vit_small"``,
+        ``"vit_base"``) o nombre completo de timm.
+    pretrained:
+        Carga los pesos ImageNet-1k (``True``) o entrena desde cero (``False``).
+        Si la descarga falla se avisa por ``logging`` y se continúa desde cero;
+        el atributo homónimo refleja lo que realmente ocurrió.
+    num_classes:
+        Clases de la cabeza nueva (``2``: ``af``=0, ``cc``=1).
+    device:
+        Dispositivo destino; ``None`` deja el modelo en CPU.
+
+    Attributes
+    ----------
+    model:
+        El ViT de timm (``model.blocks``, ``model.patch_embed``, ``model.head``).
+    model_name, num_classes, pretrained, J, embed_dim, grid_size:
+        Metadatos estructurales unificados con :class:`Jumbo`.
+
+    Raises
+    ------
+    ValueError
+        Si el alias no existe o si el modelo no tiene exactamente un token
+        prefijo (``[CLS]``), porque ``J = 1`` asume esa estructura.
+
+    Examples
+    --------
+    >>> wrapper = TimmViTWrapper("vit_tiny", pretrained=False, num_classes=2)
+    >>> wrapper.J, wrapper.embed_dim, wrapper.grid_size
+    (1, 192, (14, 14))
+    >>> wrapper.forward_features(torch.randn(2, 3, 224, 224)).shape
+    torch.Size([2, 197, 192])
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        pretrained: bool = True,
+        num_classes: int = NUM_CLASSES,
+        device: Optional[DeviceLike] = None,
+    ) -> None:
+        super().__init__()
+        self.model_name: str = _resolve_timm_name(model_name)
+        self.num_classes: int = int(num_classes)
+        self.model, self.pretrained = _create_timm_backbone(
+            self.model_name, bool(pretrained), self.num_classes
+        )
+
+        self.J: int = 1  # un único token [CLS] global
+        self.embed_dim: int = int(getattr(self.model, "embed_dim"))
+        patch_embed = getattr(self.model, "patch_embed", None)
+        grid = getattr(patch_embed, "grid_size", None)
+        fallback_grid = (IMAGE_SIZE // 16, IMAGE_SIZE // 16)
+        self.grid_size: Tuple[int, int] = (
+            tuple(int(g) for g in grid) if grid else fallback_grid
+        )
+
+        num_prefix = int(getattr(self.model, "num_prefix_tokens", self.J))
+        if num_prefix != self.J:
+            raise ValueError(
+                f"'{self.model_name}' genera {num_prefix} tokens prefijo y el "
+                f"adaptador asume J={self.J} (sólo [CLS]). Use un ViT con "
+                "class_token y global_pool='token'."
+            )
+
+        if device is not None:
+            self.to(device)
+
+        LOGGER.info(
+            "TimmViTWrapper construido: %s | J=%d | embed_dim=%d | grid=%s | "
+            "num_classes=%d | pretrained=%s | device=%s",
+            self.model_name,
+            self.J,
+            self.embed_dim,
+            self.grid_size,
+            self.num_classes,
+            self.pretrained,
+            device,
+        )
+
+    @property
+    def num_patches(self) -> int:
+        """Número de parches (``grid_size[0] * grid_size[1]``)."""
+        return int(self.grid_size[0] * self.grid_size[1])
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Secuencia completa de tokens ``(B, 1 + n_parches, embed_dim)``.
+
+        Incluye el token ``[CLS]`` en la posición ``0`` y los parches después: la
+        misma estructura que devuelve :meth:`Jumbo.forward_features` con ``J=1``.
+        """
+        return self.model.forward_features(x)
+
+    def forward_head(self, x: torch.Tensor) -> torch.Tensor:
+        """Cabeza de clasificación a partir de la secuencia de tokens."""
+        return self.model.forward_head(x)
+
+    def no_weight_decay(self) -> set:
+        """Nombres sin *weight decay*, con el prefijo ``model.`` del módulo.
+
+        :func:`src.trainer.build_optimizer` compara estos nombres con
+        ``named_parameters()``; al anidar el ViT en ``self.model`` hay que
+        reetiquetarlos (``pos_embed`` -> ``model.pos_embed``). Además se filtran
+        los que timm declara pero este modelo no tiene (``dist_token`` en los ViT
+        sin *distillation token*), para que el conjunto sea exacto.
+        """
+        inner = (
+            self.model.no_weight_decay()
+            if hasattr(self.model, "no_weight_decay")
+            else set()
+        )
+        candidates = {f"model.{name}" for name in inner}
+        own = {name for name, _ in self.named_parameters()}
+        return candidates & own
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Logits ``(B, num_classes)``."""
+        return self.model(x)
+
+    def __repr__(self) -> str:  # pragma: no cover - sólo legibilidad del log
+        return (
+            f"{self.__class__.__name__}(model_name={self.model_name!r}, "
+            f"pretrained={self.pretrained}, num_classes={self.num_classes}, "
+            f"J={self.J}, embed_dim={self.embed_dim}, grid_size={self.grid_size})"
+        )
+
+
+def build_model(
+    arch: str = "jumbo",
+    num_classes: int = NUM_CLASSES,
+    size: str = "base",
+    pretrained: bool = False,
+    pretrained_path: Optional[Union[str, Path]] = None,
+    device: Optional[DeviceLike] = None,
+    **overrides: Any,
+) -> nn.Module:
+    """Factoría unificada de backbones: Jumbo o cualquier ViT de ``timm``.
+
+    Parameters
+    ----------
+    arch:
+        ``"jumbo"`` (por defecto) o un alias de :data:`TIMM_ARCH_ALIASES`
+        (``"vit_tiny"``, ``"vit_small"``, ``"vit_base"`` y sus nombres completos).
+        Ver :data:`VALID_ARCHS`.
+    num_classes:
+        Clases de salida (``2``: ``af``=0, ``cc``=1).
+    size:
+        Tamaño Jumbo (``"pico"``...``"base"``). **Sólo** se usa con
+        ``arch="jumbo"``; se ignora para los backbones timm.
+    pretrained:
+        Sólo para timm: carga los pesos ImageNet-1k del Hub.
+    pretrained_path:
+        Sólo para Jumbo: checkpoint ``.pth`` del que transferir todo salvo la
+        cabeza (plan 4.6).
+    device:
+        Dispositivo destino; ``None`` deja el modelo en CPU.
+    **overrides:
+        Sólo para Jumbo: sobrescrituras de :data:`JUMBO_CONFIGS`
+        (``depth``, ``drop_path_rate``, ...).
+
+    Returns
+    -------
+    torch.nn.Module
+        :class:`Jumbo` o :class:`TimmViTWrapper`; ambos exponen ``.J``,
+        ``.embed_dim``, ``.grid_size``, ``forward_features()``, ``forward()`` y
+        ``no_weight_decay()``.
+
+    Raises
+    ------
+    ValueError
+        Si ``arch`` no es válido, si se combina ``pretrained_path`` con un
+        backbone timm o si se pasan ``overrides`` a un backbone timm.
+
+    Examples
+    --------
+    >>> build_model("vit_tiny", num_classes=2).forward_features(
+    ...     torch.randn(1, 3, 224, 224)
+    ... ).shape
+    torch.Size([1, 197, 192])
+    >>> build_model("jumbo", size="pico").J
+    6
+    """
+    key = str(arch).strip().lower()
+
+    if key == "jumbo":
+        return build_jumbo(
+            size=size,
+            num_classes=num_classes,
+            pretrained_path=pretrained_path,
+            device=device,
+            **overrides,
+        )
+
+    if key not in TIMM_ARCH_ALIASES:
+        raise ValueError(
+            f"Arquitectura desconocida: {arch!r}. Opciones: {list(VALID_ARCHS)}."
+        )
+    if pretrained_path is not None:
+        raise ValueError(
+            "pretrained_path sólo se admite con arch='jumbo' (checkpoints Jumbo). "
+            "Para backbones timm use pretrained=True."
+        )
+    if overrides:
+        raise ValueError(
+            f"Los backbones timm no aceptan sobrescrituras de configuración: "
+            f"{sorted(overrides)}."
+        )
+
+    model = TimmViTWrapper(
+        key, pretrained=pretrained, num_classes=num_classes, device=device
+    )
+    LOGGER.info(
+        "Backbone timm listo: %s | J=%d | embed_dim=%d | grid=%s | %s",
+        model.model_name,
+        model.J,
+        model.embed_dim,
+        model.grid_size,
+        _parameter_report(model),
+    )
+    return model
+
+
+# --------------------------------------------------------------------------- #
+# 8. Smoke-test de validación (plan_fase2.md, sección 7)
 # --------------------------------------------------------------------------- #
 def _parameter_report(model: nn.Module) -> str:
     """Resumen legible del número de parámetros (total y entrenables)."""
@@ -1107,13 +1583,127 @@ def run_smoke_test(
     return model
 
 
+def run_timm_smoke_test(
+    arch: str = "vit_tiny",
+    num_classes: int = NUM_CLASSES,
+    batch_size: int = 2,
+    seed: int = 0,
+    check_backward: bool = True,
+    pretrained: bool = False,
+    device: Optional[DeviceLike] = None,
+) -> nn.Module:
+    """Valida un backbone timm (Fase 9) con la API estructural de Jumbo.
+
+    Comprueba:
+
+    1. :func:`build_model` construye el :class:`TimmViTWrapper` con cabeza
+       ``embed_dim -> num_classes``.
+    2. ``forward`` de ``(B, 3, 224, 224)`` devuelve *logits* ``(B, num_classes)``.
+    3. ``forward_features`` devuelve ``(B, 1 + n_parches, embed_dim)`` con
+       ``n_parches == grid_size[0] * grid_size[1]`` y ``J == 1``.
+    4. ``no_weight_decay()`` contiene nombres presentes en ``named_parameters()``
+       (lo que necesita :func:`src.trainer.build_optimizer`).
+    5. El grafo es diferenciable y ningún gradiente es ``NaN``/``inf``.
+
+    Parameters
+    ----------
+    arch:
+        Alias del backbone (``"vit_tiny"``, ``"vit_small"``, ``"vit_base"``).
+    num_classes:
+        Clases de salida (``2``: ``af``/``cc``).
+    batch_size:
+        Tamaño del lote sintético.
+    seed:
+        Semilla de la entrada aleatoria.
+    check_backward:
+        Si se ejecuta ``logits.sum().backward()`` y se revisan los gradientes.
+    pretrained:
+        Si se cargan los pesos ImageNet-1k (puede requerir red la primera vez).
+    device:
+        Dispositivo destino (``None`` = CPU).
+
+    Returns
+    -------
+    torch.nn.Module
+        El modelo construido (para inspección en el *notebook* o la consola).
+    """
+    torch.manual_seed(seed)
+    target = torch.device(device) if device is not None else torch.device("cpu")
+
+    print(f"\n=== 1. Construcción ({arch}) ===")
+    model = build_model(
+        arch, num_classes=num_classes, pretrained=pretrained, device=target
+    )
+    assert isinstance(model, TimmViTWrapper), type(model)
+    print(f"  {model}")
+    print(f"  {_parameter_report(model)}")
+
+    print("\n=== 2. forward -> logits ===")
+    inputs = torch.randn(batch_size, 3, IMAGE_SIZE, IMAGE_SIZE, device=target)
+    logits = model(inputs)
+    print(f"  logits={tuple(logits.shape)} {logits.dtype}")
+    assert logits.shape == (batch_size, num_classes), logits.shape
+
+    print("\n=== 3. forward_features y metadatos ===")
+    tokens = model.forward_features(inputs)
+    n_patches = int(model.grid_size[0] * model.grid_size[1])
+    print(
+        f"  J={model.J} | embed_dim={model.embed_dim} | grid_size={model.grid_size} "
+        f"| n_parches={n_patches}"
+    )
+    print(f"  features={tuple(tokens.shape)}")
+    assert model.J == 1, model.J
+    assert tokens.shape == (batch_size, 1 + n_patches, model.embed_dim), tokens.shape
+    assert model.num_patches == n_patches, (model.num_patches, n_patches)
+    assert model.model.head.out_features == num_classes, model.model.head.out_features
+
+    print("\n=== 4. no_weight_decay ===")
+    named = dict(model.named_parameters())
+    no_decay = sorted(model.no_weight_decay())
+    print(f"  sin decay: {no_decay}")
+    for name in no_decay:
+        assert name in named, f"{name} no está en named_parameters()"
+    assert "model.pos_embed" in no_decay, no_decay
+
+    if check_backward:
+        print("\n=== 5. Gradientes ===")
+        logits.sum().backward()
+        grads = [
+            param.grad
+            for param in model.parameters()
+            if param.requires_grad and param.grad is not None
+        ]
+        assert grads, "ningún parámetro recibió gradiente"
+        for grad in grads:
+            assert torch.isfinite(grad).all(), "gradiente no finito"
+        print(f"  OK: {len(grads)} tensores con gradiente finito")
+
+    print("\nTodos los chequeos del backbone timm (Fase 9) pasaron correctamente.")
+    return model
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Punto de entrada del smoke-test: ``python -m src.models``."""
     parser = argparse.ArgumentParser(
-        description="Smoke-test de la Fase 2: arquitectura Jumbo ViT de 2 clases."
+        description=(
+            "Smoke-test de modelos: arquitectura Jumbo (Fase 2) o backbones "
+            "timm con la API unificada (Fase 9)."
+        )
     )
     parser.add_argument(
-        "--size", default="base", choices=sorted(JUMBO_CONFIGS), help="Tamaño Jumbo."
+        "--arch",
+        default="jumbo",
+        choices=list(VALID_ARCHS),
+        help=(
+            "Modelo a validar: 'jumbo' (ViT con Jumbo Tokens) o un backbone de "
+            "timm ('vit_tiny', 'vit_small', 'vit_base')."
+        ),
+    )
+    parser.add_argument(
+        "--size",
+        default="base",
+        choices=sorted(JUMBO_CONFIGS),
+        help="Tamaño Jumbo (sólo con --arch jumbo).",
     )
     parser.add_argument("--num-classes", type=int, default=NUM_CLASSES)
     parser.add_argument("--batch-size", type=int, default=2)
@@ -1126,27 +1716,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--pretrained",
         default=None,
-        help="Checkpoint (.pth) opcional para probar la carga sin la cabeza.",
+        help=(
+            "Sólo --arch jumbo: checkpoint (.pth) opcional para probar la carga "
+            "sin la cabeza."
+        ),
+    )
+    parser.add_argument(
+        "--timm-pretrained",
+        action="store_true",
+        help=(
+            "Sólo backbones timm: carga los pesos ImageNet-1k del Hub (puede "
+            "requerir red la primera vez)."
+        ),
     )
     parser.add_argument(
         "--no-backward", action="store_true", help="Omite el chequeo de gradientes."
     )
     parser.add_argument(
-        "--no-attn", action="store_true", help="Omite el chequeo de get_attn."
+        "--no-attn",
+        action="store_true",
+        help="Omite el chequeo de get_attn (sólo --arch jumbo).",
     )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
-    run_smoke_test(
-        size=args.size,
-        num_classes=args.num_classes,
-        batch_size=args.batch_size,
-        seed=args.seed,
-        check_backward=not args.no_backward,
-        check_attn=not args.no_attn,
-        pretrained_path=args.pretrained,
-        device=args.device,
-    )
+
+    if args.arch == "jumbo":
+        run_smoke_test(
+            size=args.size,
+            num_classes=args.num_classes,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            check_backward=not args.no_backward,
+            check_attn=not args.no_attn,
+            pretrained_path=args.pretrained,
+            device=args.device,
+        )
+    else:
+        if args.pretrained is not None:
+            parser.error("--pretrained (.pth) sólo aplica a --arch jumbo.")
+        run_timm_smoke_test(
+            arch=args.arch,
+            num_classes=args.num_classes,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            check_backward=not args.no_backward,
+            pretrained=args.timm_pretrained,
+            device=args.device,
+        )
     return 0
 
 
