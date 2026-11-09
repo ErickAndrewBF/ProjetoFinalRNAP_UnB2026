@@ -23,6 +23,10 @@ Salida
 ``<output-dir>/comparison_plot.png`` a ``--dpi`` (300 por defecto) con el
 backend ``Agg`` (no requiere pantalla), listo para la tesis.
 
+El CSV se lee con **pandas** (``pd.read_csv``) y el filtrado/orden de las
+configuraciones se hace con ``to_numeric``/``sort_values``/``head`` (Fase 14);
+matplotlib sigue siendo la única dependencia opcional en tiempo de dibujo.
+
 Uso
 ---
 ::
@@ -38,10 +42,11 @@ Uso
 from __future__ import annotations
 
 import argparse
-import csv
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import pandas as pd
 
 LOGGER = logging.getLogger("plot_comparison")
 
@@ -86,8 +91,30 @@ VALID_MODES: Tuple[str, str, str] = ("bar", "grouped", "curve")
 # --------------------------------------------------------------------------- #
 # 1. Lectura del CSV y etiquetas
 # --------------------------------------------------------------------------- #
-def cast_record(row: Dict[str, str]) -> Dict[str, Any]:
-    """Convierte las celdas numéricas del CSV (``""`` -> ``None``).
+def load_frame(csv_path: Path) -> pd.DataFrame:
+    """``DataFrame`` del CSV del consolidado (vacío si el fichero no existe).
+
+    Las columnas de :data:`NUMERIC_FIELDS` se fuerzan a ``float`` con
+    ``pandas.to_numeric`` (las celdas vacías quedan como ``NaN``); el resto se
+    lee como texto para no perder identificadores.
+
+    Examples
+    --------
+    >>> load_frame(Path("no-existe.csv")).empty
+    True
+    """
+    path = Path(csv_path)
+    if not path.is_file():
+        return pd.DataFrame(columns=list(NUMERIC_FIELDS))
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+    for column in NUMERIC_FIELDS:
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame
+
+
+def cast_record(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Normaliza una fila: ``""``/``NaN`` -> ``None`` y numéricos -> ``float``.
 
     Examples
     --------
@@ -96,10 +123,14 @@ def cast_record(row: Dict[str, str]) -> Dict[str, Any]:
     """
     record: Dict[str, Any] = {}
     for key, value in row.items():
-        text = "" if value is None else str(value).strip()
         if key in NUMERIC_FIELDS:
-            record[key] = float(text) if text else None
+            number = pd.to_numeric(value, errors="coerce")
+            record[key] = None if pd.isna(number) else float(number)
         else:
+            missing = value is None or (
+                not isinstance(value, str) and pd.isna(value)
+            )
+            text = "" if missing else str(value).strip()
             record[key] = text or None
     return record
 
@@ -112,10 +143,8 @@ def load_summary(csv_path: Path) -> List[Dict[str, Any]]:
     >>> load_summary(Path("no-existe.csv"))
     []
     """
-    if not Path(csv_path).is_file():
-        return []
-    with Path(csv_path).open("r", encoding="utf-8", newline="") as handle:
-        return [cast_record(row) for row in csv.DictReader(handle)]
+    frame = load_frame(csv_path)
+    return [cast_record(row) for row in frame.to_dict("records")]
 
 
 def short_label(record: Dict[str, Any]) -> str:
@@ -174,6 +203,9 @@ def prepare_records(
 ) -> List[Dict[str, Any]]:
     """Filtra por ``min_value``, ordena por ``value`` (desc.) y recorta a ``top_n``.
 
+    Todo con pandas: ``to_numeric`` + ``notna`` descartan las filas sin la
+    métrica pedida, ``sort_values`` ordena y ``head`` recorta.
+
     Examples
     --------
     >>> rows = [{"acc1": 10.0}, {"acc1": 70.0}, {"acc1": None}]
@@ -184,13 +216,19 @@ def prepare_records(
     >>> [row["acc1"] for row in prepare_records(rows, min_value=50.0)]
     [70.0]
     """
-    usable = [record for record in records if isinstance(record.get(value), float)]
+    frame = pd.DataFrame(list(records))
+    if frame.empty or value not in frame.columns:
+        return []
+    frame = frame.assign(**{value: pd.to_numeric(frame[value], errors="coerce")})
+    frame = frame[frame[value].notna()]
     if min_value is not None:
-        usable = [
-            record for record in usable if float(record[value]) >= float(min_value)
-        ]
-    usable.sort(key=lambda record: float(record[value]), reverse=True)
-    return usable if top_n is None or top_n <= 0 else usable[: int(top_n)]
+        frame = frame[frame[value] >= float(min_value)]
+    if frame.empty:
+        return []
+    frame = frame.sort_values(by=value, ascending=False, kind="stable")
+    if top_n is not None and int(top_n) > 0:
+        frame = frame.head(int(top_n))
+    return [cast_record(row) for row in frame.to_dict("records")]
 
 
 def baseline_values(

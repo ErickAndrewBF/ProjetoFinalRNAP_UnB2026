@@ -42,6 +42,15 @@ partir de la dispersión real de distancias) más la consolidación de resultado
 en ``scripts/evaluate_experiments.py`` y ``scripts/plot_comparison.py``. Ver
 ``cline_docs/plan_fase13.md``.
 
+Fase 14: calibración dinámica conectada a la CLI. ``scripts/run_reranking.py``
+acepta ``--calibrate-tau {none,random,knn}`` con ``--calibrate-percentile`` /
+``--calibrate-target``; el modo ``knn`` usa
+:meth:`src.compression_scorer.CompressionScorer.calibrate_tau_from_pairs`
+sobre los pares ``(consulta, vecino de su clase)`` del índice por clase (el
+régimen local del PCNN) y el mapeo queda documentado en ``compression.json``.
+Los scripts de evaluación pasan a usar ``pandas`` y la suite vive en
+``tests/``. Ver ``cline_docs/plan_fase14.md``.
+
 Los nombres de :mod:`src.dataset`, :mod:`src.models`, :mod:`src.comparator`,
 :mod:`src.trainer`, :mod:`src.categorizer`, :mod:`src.cbnn` y
 :mod:`src.compression_scorer` se re-exportan de forma perezosa (PEP 562) para que
@@ -56,7 +65,7 @@ módulo.
 from importlib import import_module
 from typing import Any, Dict, List, Tuple
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 #: Nombres públicos re-exportados desde :mod:`src.dataset`.
 _DATASET_API = (

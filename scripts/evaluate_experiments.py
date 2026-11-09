@@ -17,10 +17,10 @@ Salidas (por defecto junto a los resultados)::
 
 Notas
 -----
-* **Sin ``pandas``**: ``env/`` sólo instala ``matplotlib`` como dependencia
-  opcional (``requirements.txt``), así que el CSV/Markdown/JSON se escriben con
-  la librería estándar (``csv``/``json``). ``scripts/plot_comparison.py`` lee
-  después ese mismo CSV.
+* **pandas** (Fase 14): la tabla se construye con :func:`to_frame`, se filtra
+  con máscaras vectorizadas y se escribe con ``DataFrame.to_csv``
+  (``float_format="%.4f"``, ``na_rep=""``). ``scripts/plot_comparison.py`` lee
+  después ese mismo CSV con ``pandas.read_csv``.
 * Los nombres de columna siguen el vocabulario de ``metrics.json``
   (``acc1``/``acc_af``/``acc_cc``), no el ``accuracy_top1`` del borrador del
   plan, para poder cruzar la tabla con los artefactos sin traducciones.
@@ -47,13 +47,15 @@ Uso
 from __future__ import annotations
 
 import argparse
-import csv
 import fnmatch
 import json
 import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
 
 LOGGER = logging.getLogger("evaluate_experiments")
 
@@ -153,6 +155,86 @@ def _as_float(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _is_missing(value: Any) -> bool:
+    """``True`` para ``None``, ``NaN``, ``pd.NA`` y ``NaT``.
+
+    Examples
+    --------
+    >>> _is_missing(None), _is_missing(float("nan")), _is_missing("zstd")
+    (True, True, False)
+    """
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):  # pragma: no cover - valores no escalares
+        return False
+
+
+def _py_scalar(value: Any) -> Any:
+    """Escalar nativo (``int``/``float``/``str``) o ``None`` si falta.
+
+    Examples
+    --------
+    >>> _py_scalar(np.int64(7)), _py_scalar(np.float64("nan")), _py_scalar("x")
+    (7, None, 'x')
+    """
+    if _is_missing(value):
+        return None
+    item = getattr(value, "item", None)
+    return item() if callable(item) else value
+
+
+def _clean_records(records: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convierte los escalares de pandas/NumPy a tipos nativos y vacía los nulos.
+
+    Examples
+    --------
+    >>> _clean_records([{"acc1": np.float64(73.5), "compressor": np.nan}])
+    [{'acc1': 73.5, 'compressor': None}]
+    """
+    return [
+        {key: _py_scalar(value) for key, value in record.items()}
+        for record in records
+    ]
+
+
+def to_frame(
+    records: Sequence[Dict[str, Any]],
+    columns: Sequence[str] = CSV_COLUMNS,
+) -> pd.DataFrame:
+    """``DataFrame`` de los registros con las columnas y *dtypes* del CSV.
+
+    Las columnas de :data:`NUMERIC_COLUMNS` se fuerzan a ``float64``, los
+    recuentos de :data:`INTEGER_COLUMNS` a ``Int64`` (admite nulos) y el resto
+    queda como texto; así ``to_csv(float_format="%.4f")`` escribe ``73.7374``
+    para ``acc1`` y ``198`` para ``n_test``, igual que la versión de la Fase 13.
+
+    Examples
+    --------
+    >>> frame = to_frame([{"run_name": "a", "acc1": 73.7373, "n_test": 198}])
+    >>> list(frame.columns[:2]), float(frame.loc[0, "acc1"])
+    (['run_name', 'engine'], 73.7373)
+    >>> int(frame.loc[0, "n_test"]), frame.loc[0, "compressor"] is None
+    (198, True)
+    """
+    frame = pd.DataFrame(list(records))
+    for column in columns:
+        if column not in frame.columns:
+            frame[column] = None
+    frame = frame[list(columns)]
+    for column in columns:
+        if column in INTEGER_COLUMNS:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(
+                "Int64"
+            )
+        elif column in NUMERIC_COLUMNS:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        else:
+            frame[column] = frame[column].astype("object")
+    return frame
 
 
 def extract_rerank_block(
@@ -394,6 +476,13 @@ def filter_records(
     >>> kept, dropped = filter_records(runs, min_acc1=50.0)
     >>> kept[0]["run_name"], dropped[0][1]
     ('b', '--min-acc1 (10.00 < 50.00)')
+
+    Notas
+    -----
+    ``--only-compressors``/``--only-metrics`` **desactivan** sus listas de
+    ignorados (así se puede revivir un compresor vetado por defecto), igual que
+    en la versión de la Fase 13; los filtros de ejecución y de motor sí se
+    combinan entre sí.
     """
     only_runs_l = _normalize(only_runs)
     ignore_runs_l = _normalize(ignore_runs) or []
@@ -405,45 +494,91 @@ def filter_records(
     ignore_metrics_l = _normalize(ignore_metrics) or []
     threshold = None if min_acc1 is None else float(min_acc1)
 
-    kept: List[Dict[str, Any]] = []
-    dropped: List[Tuple[str, str]] = []
-    for record in records:
-        name = str(record.get("run_name") or "")
-        engine = str(record.get("engine") or "").strip().lower()
-        compressor = str(record.get("compressor") or "").strip().lower()
-        metric = str(record.get("metric") or "").strip().lower()
-        acc1 = _as_float(record.get("acc1"))
-        reason = ""
+    frame = pd.DataFrame(list(records))
+    if frame.empty:
+        return [], []
+    for column in ("run_name", "engine", "compressor", "metric"):
+        if column not in frame.columns:
+            frame[column] = ""
+    names = frame["run_name"].fillna("").astype(str).str.strip()
+    engines = frame["engine"].fillna("").astype(str).str.strip().str.lower()
+    compressors = frame["compressor"].fillna("").astype(str).str.strip().str.lower()
+    metrics = frame["metric"].fillna("").astype(str).str.strip().str.lower()
+    accuracies = pd.to_numeric(frame.get("acc1"), errors="coerce").fillna(0.0)
+    smoke = (
+        frame["smoke"].fillna(False).astype(bool)
+        if "smoke" in frame.columns
+        else pd.Series(False, index=frame.index)
+    )
+    compressed = engines == "compression"
 
-        if only_runs_l is not None and not matches_any(name.lower(), only_runs_l):
-            reason = "--only-runs"
-        elif matches_any(name.lower(), ignore_runs_l):
-            reason = "--ignore-runs"
-        elif exclude_smoke and record.get("smoke"):
-            reason = "--exclude-smoke"
-        elif only_smoke and not record.get("smoke"):
-            reason = "--only-smoke"
-        elif only_engines_l is not None and engine not in only_engines_l:
-            reason = "--only-engines"
-        elif engine in ignore_engines_l:
-            reason = "--ignore-engines"
-        elif engine == "compression" and only_compressors_l is not None:
-            if compressor not in only_compressors_l:
-                reason = "--only-compressors"
-        elif engine == "compression" and compressor in ignore_compressors_l:
-            reason = "--ignore-compressors"
-        elif engine == "compression" and only_metrics_l is not None:
-            if metric not in only_metrics_l:
-                reason = "--only-metrics"
-        elif engine == "compression" and metric in ignore_metrics_l:
-            reason = "--ignore-metrics"
-        elif threshold is not None and (acc1 or 0.0) < threshold:
-            reason = f"--min-acc1 ({acc1 or 0.0:.2f} < {threshold:.2f})"
+    conditions: List[Tuple[np.ndarray, Any]] = []
 
-        if reason:
-            dropped.append((name, reason))
-            continue
-        kept.append(record)
+    def add(mask: Any, reason: Any) -> None:
+        """Registra ``(máscara, motivo)`` respetando el orden de prioridad."""
+        conditions.append(
+            (
+                np.asarray(mask.fillna(False) if hasattr(mask, "fillna") else mask,
+                           dtype=bool),
+                reason,
+            )
+        )
+
+    if only_runs_l is not None:
+        add(
+            ~names.str.lower().map(lambda value: matches_any(value, only_runs_l)),
+            "--only-runs",
+        )
+    if ignore_runs_l:
+        add(
+            names.str.lower().map(lambda value: matches_any(value, ignore_runs_l)),
+            "--ignore-runs",
+        )
+    if exclude_smoke:
+        add(smoke, "--exclude-smoke")
+    if only_smoke:
+        add(~smoke, "--only-smoke")
+    if only_engines_l is not None:
+        add(~engines.isin(only_engines_l), "--only-engines")
+    if ignore_engines_l:
+        add(engines.isin(ignore_engines_l), "--ignore-engines")
+    if only_compressors_l is not None:
+        add(compressed & ~compressors.isin(only_compressors_l), "--only-compressors")
+    elif ignore_compressors_l:
+        # Misma semántica que la Fase 13: ``--only-compressors`` desactiva la
+        # lista de ignorados (permite revivir un compresor vetado por defecto).
+        add(compressed & compressors.isin(ignore_compressors_l), "--ignore-compressors")
+    if only_metrics_l is not None:
+        add(compressed & ~metrics.isin(only_metrics_l), "--only-metrics")
+    elif ignore_metrics_l:
+        add(compressed & metrics.isin(ignore_metrics_l), "--ignore-metrics")
+    if threshold is not None:
+        below = accuracies < threshold
+        add(
+            below,
+            np.array(
+                [
+                    f"--min-acc1 ({value:.2f} < {threshold:.2f})"
+                    for value in accuracies
+                ],
+                dtype=object,
+            ),
+        )
+
+    if not conditions:
+        return _clean_records(frame.to_dict("records")), []
+
+    reasons = np.select(
+        [mask for mask, _ in conditions],
+        [reason for _, reason in conditions],
+        default="",
+    )
+    kept_mask = np.array([not str(reason) for reason in reasons], dtype=bool)
+    kept = _clean_records(frame[kept_mask].to_dict("records"))
+    dropped = [
+        (str(name), str(reason))
+        for name, reason in zip(names[~kept_mask], reasons[~kept_mask])
+    ]
     return kept, dropped
 
 
@@ -452,7 +587,9 @@ def sort_records(
     key: str = "acc1",
     ascending: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Ordena los registros por ``key`` (numérica o textual).
+    """Ordena los registros por ``key`` (numérica o textual) con pandas.
+
+    Los valores ausentes van al final en ambos sentidos (``na_position``).
 
     Examples
     --------
@@ -461,16 +598,20 @@ def sort_records(
     [70.0, 10.0]
     >>> [row["acc1"] for row in sort_records(rows, ascending=True)]
     [10.0, 70.0]
+    >>> [row.get("acc1") for row in sort_records(rows + [{"x": 1}])]
+    [70.0, 10.0, None]
     """
-
-    def sort_key(record: Dict[str, Any]) -> Tuple[int, float, str]:
-        value = record.get(key)
-        number = _as_float(value) if key in NUMERIC_COLUMNS else None
-        if number is not None:
-            return (0, number, "")
-        return (1, 0.0, str(value or ""))
-
-    return sorted(records, key=sort_key, reverse=not ascending)
+    frame = pd.DataFrame(list(records))
+    if frame.empty or key not in frame.columns:
+        return _clean_records(list(records))
+    if key in NUMERIC_COLUMNS:
+        frame = frame.assign(**{key: pd.to_numeric(frame[key], errors="coerce")})
+    else:
+        frame = frame.assign(**{key: frame[key].astype("object")})
+    frame = frame.sort_values(
+        by=key, ascending=bool(ascending), kind="stable", na_position="last"
+    )
+    return _clean_records(frame.to_dict("records"))
 
 
 # --------------------------------------------------------------------------- #
@@ -633,7 +774,7 @@ def describe_filters(filters: Dict[str, Any]) -> List[str]:
 def best_by(
     records: Sequence[Dict[str, Any]], key: str = "compressor"
 ) -> List[Dict[str, Any]]:
-    """Mejor ``acc1`` por valor de ``key``, de mayor a menor.
+    """Mejor ``acc1`` por valor de ``key``, de mayor a menor (``groupby``).
 
     Examples
     --------
@@ -643,16 +784,18 @@ def best_by(
     >>> [(row["compressor"], row["acc1"]) for row in best_by(rows)]
     [('zstd', 75.0), ('lz4', 60.0)]
     """
-    best: Dict[str, Dict[str, Any]] = {}
-    for record in records:
-        acc1 = _as_float(record.get("acc1"))
-        if acc1 is None:
-            continue
-        name = str(record.get(key) or "")
-        current = best.get(name)
-        if current is None or acc1 > (_as_float(current.get("acc1")) or 0.0):
-            best[name] = record
-    return sort_records(list(best.values()), key="acc1")
+    frame = pd.DataFrame(list(records))
+    if frame.empty or key not in frame.columns:
+        return []
+    frame = frame.assign(acc1=pd.to_numeric(frame.get("acc1"), errors="coerce"))
+    frame = frame[frame["acc1"].notna()]
+    if frame.empty:
+        return []
+    groups = frame[key].fillna("").astype(str)
+    winners = frame["acc1"].groupby(groups, sort=False).idxmax()
+    return sort_records(
+        _clean_records(frame.loc[winners].to_dict("records")), key="acc1"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -663,21 +806,32 @@ def write_csv(
     path: Path,
     columns: Sequence[str] = CSV_COLUMNS,
 ) -> Path:
-    """Escribe la tabla plana (una fila por ejecución) y devuelve la ruta."""
+    """Escribe la tabla plana (una fila por ejecución) con pandas.
+
+    ``float_format="%.4f"`` y ``na_rep=""`` reproducen el formato exacto de la
+    Fase 13 (``acc1`` con 4 decimales, celdas vacías para lo ausente y recuentos
+    enteros sin decimales).
+
+    Examples
+    --------
+    >>> import tempfile
+    >>> target = Path(tempfile.mkdtemp()) / "t.csv"
+    >>> write_csv([{"run_name": "a", "acc1": 73.737373, "n_test": 198}],
+    ...           target, ("run_name", "acc1", "n_test")).is_file()
+    True
+    >>> print(target.read_text().strip().splitlines()[1])
+    a,73.7374,198
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(
-            handle, fieldnames=list(columns), extrasaction="ignore"
-        )
-        writer.writeheader()
-        for record in records:
-            writer.writerow(
-                {
-                    column: _csv_cell(record.get(column), column)
-                    for column in columns
-                }
-            )
+    frame = to_frame(records, columns)
+    frame.to_csv(
+        target,
+        index=False,
+        na_rep="",
+        float_format="%.4f",
+        lineterminator="\n",
+    )
     return target
 
 
@@ -759,7 +913,7 @@ def write_json_report(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "filters": dict(filters or {}),
         "count": len(records),
-        "runs": list(records),
+        "runs": _clean_records(records),
         "excluded": [
             {"run_name": name, "reason": reason} for name, reason in excluded
         ],
@@ -769,27 +923,6 @@ def write_json_report(
         encoding="utf-8",
     )
     return target
-
-
-def _csv_cell(value: Any, column: str = "") -> str:
-    """Celda CSV: ``None`` -> ``""``, enteros sin decimales y números con 4.
-
-    Examples
-    --------
-    >>> _csv_cell(73.737373), _csv_cell(None), _csv_cell("zstd")
-    ('73.7374', '', 'zstd')
-    >>> _csv_cell(198.0, "n_test"), _csv_cell(198.0, "acc1")
-    ('198', '198.0000')
-    """
-    if value is None:
-        return ""
-    number = _as_float(value)
-    if number is None:
-        return str(value)
-    if column in INTEGER_COLUMNS and float(number).is_integer():
-        return str(int(number))
-    return f"{number:.4f}"
-
 
 
 # --------------------------------------------------------------------------- #

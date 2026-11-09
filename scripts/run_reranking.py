@@ -51,17 +51,37 @@ protocolo oficial **PCNN** (*Probable-Class Nearest Neighbors*):
 * ``--cpu-threads`` y ``--score-block-size`` limitan hilos de CPU y memoria
   (matriz de similitud por bloques) para no saturar el NAS compartido.
 
+Fase 14 (``cline_docs/plan_fase14.md``)
+---------------------------------------
+Calibración **dinámica** de la pendiente ``tau`` del mapeo ``exp``
+(``--affinity-mapping exp``), antes de medir ninguna afinidad:
+
+* ``--calibrate-tau none`` (por defecto): ``tau`` = ``--affinity-tau``;
+* ``--calibrate-tau random``: pares aleatorios de *train*
+  (:meth:`src.compression_scorer.CompressionScorer.calibrate_tau`, Fase 13);
+* ``--calibrate-tau knn``: pares ``(consulta, vecino de su clase)`` obtenidos
+  del índice por clase (:func:`calibration_pairs_knn` +
+  :meth:`src.compression_scorer.CompressionScorer.calibrate_tau_from_pairs`),
+  es decir el régimen **local** que evalúa el PCNN.
+
+Con cualquier modo, ``tau = -ln(--calibrate-target) / d_ref`` y ``d_ref`` es el
+percentil ``--calibrate-percentile`` de las distancias medidas; el mapeo usado
+(``affinity_mapping``, ``tau`` y el bloque ``calibration`` con el modo, el
+percentil y la afinidad objetivo) queda documentado en ``compression.json``.
+
 Estructura de salida (siempre fuera de ``/home``)::
 
     <output-dir>/
     ├── config.json        # args + version + device + D + tamaños (N_train, N_test)
+    │                      #   (+ affinity_mapping, affinity_tau, calibrate_tau)
     ├── metrics.json       # {"classifier": {...}, "knn": {...}, "rerank": {...},
     │                      #  "pcnn": {...}, "settings": {...}}
     ├── predictions.json   # por muestra: path, gt, pred_C, conf_C,
     │                      #             topN_indices, affinities, pred_rerank, conf_rerank
     │                      #             (+ bloque "pcnn" con clases/vecinos/afinidades)
     ├── compression.json   # sólo con --similarity-engine compression:
-    │                      #             compresor, métrica, caché y bins
+    │                      #             compresor, métrica, mapeo de afinidad,
+    │                      #             tau + calibration{}, caché y bins
     ├── embeddings.npz     # sólo con --save-embeddings: E_train, y_train, E_test, y_test
     └── logs/rerank.log    # eco de la consola (patrón de la Fase 4)
 
@@ -94,6 +114,13 @@ Uso
         --classifier-ckpt <C>/checkpoints/best.pt
         --comparator-ckpt <S>/checkpoints/best.pt
         --similarity-engine comparator_s --rerank pcnn --pcnn-k 2 --pcnn-n 3
+
+    # Fase 14: PCNN + calibración local de tau (pares consulta -> vecino)
+    env/bin/python scripts/run_reranking.py --size pico --num-workers 0 \\
+        --classifier-ckpt <C>/checkpoints/best.pt \\
+        --similarity-engine compression --compressor zstd --metric ncd \\
+        --affinity-mapping exp --calibrate-tau knn \\
+        --calibrate-percentile 95 --calibrate-target 0.05
 
     # reutilizar embeddings ya calculados (p. ej. para cambiar k o N)
     env/bin/python scripts/run_reranking.py --load-embeddings <run>/embeddings.npz ...
@@ -208,6 +235,18 @@ DEFAULT_SCORE_BLOCK_SIZE: int = 512
 
 #: Claves mínimas que debe contener un ``embeddings.npz`` reutilizable.
 EMBEDDING_KEYS: Tuple[str, str, str, str] = ("E_train", "y_train", "E_test", "y_test")
+
+#: Modos de calibración de ``tau`` (Fase 14, plan_fase14.md sección 3).
+VALID_CALIBRATION_MODES: Tuple[str, str, str] = ("none", "random", "knn")
+
+#: Percentil de las distancias usado como ``d_ref`` (``--calibrate-percentile``).
+DEFAULT_CALIBRATE_PERCENTILE: float = 95.0
+
+#: Afinidad objetivo en ``d_ref`` (``--calibrate-target``).
+DEFAULT_CALIBRATE_TARGET: float = 0.05
+
+#: Consultas de train muestreadas para calibrar (``--calibrate-samples``).
+DEFAULT_CALIBRATE_SAMPLES: int = 30
 
 
 # --------------------------------------------------------------------------- #
@@ -671,6 +710,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_AFFINITY_TAU,
         help="Pendiente del mapeo exponencial de afinidad.",
+    )
+    engine.add_argument(
+        "--calibrate-tau",
+        default="none",
+        choices=list(VALID_CALIBRATION_MODES),
+        help=(
+            "Calibra tau antes de evaluar (Fase 14): none deja --affinity-tau; "
+            "random usa pares aleatorios de train (protocolo Fase 13); knn usa "
+            "pares (consulta, vecino de su clase) del índice por clase."
+        ),
+    )
+    engine.add_argument(
+        "--calibrate-percentile",
+        type=float,
+        default=DEFAULT_CALIBRATE_PERCENTILE,
+        help="Percentil de las distancias que se toma como d_ref al calibrar tau.",
+    )
+    engine.add_argument(
+        "--calibrate-target",
+        type=float,
+        default=DEFAULT_CALIBRATE_TARGET,
+        help=(
+            "Afinidad objetivo en d_ref: tau = -ln(target) / d_ref "
+            "(0 < target < 1)."
+        ),
+    )
+    engine.add_argument(
+        "--calibrate-samples",
+        type=int,
+        default=DEFAULT_CALIBRATE_SAMPLES,
+        help="Consultas de train muestreadas para calibrar tau (>= 2).",
+    )
+    engine.add_argument(
+        "--calibrate-neighbors",
+        type=int,
+        default=None,
+        help=(
+            "Vecinos por consulta en --calibrate-tau knn "
+            "(por defecto, el valor de --pcnn-n)."
+        ),
     )
 
     rerank = parser.add_argument_group("re-ranking")
@@ -1793,6 +1872,293 @@ def build_class_index(
         return ExactClassKnnIndex(E_train, y_train, metric=metric)
 
 
+def calibration_pairs_knn(
+    index: ClassKnnIndex,
+    E_train: torch.Tensor,
+    y_train: torch.Tensor,
+    n_neighbors: int = DEFAULT_PCNN_N,
+    max_samples: int = DEFAULT_CALIBRATE_SAMPLES,
+    seed: int = 0,
+) -> List[Tuple[int, int]]:
+    """Pares ``(consulta, vecino)`` **reales** del régimen local (Fase 14).
+
+    Para ``--calibrate-tau knn``: se muestrean ``max_samples`` muestras de
+    *train*, se buscan sus ``n_neighbors`` vecinos más cercanos **dentro de su
+    propia clase** en el índice de :func:`build_class_index` (el mismo que usa
+    el protocolo PCNN, así que el régimen es idéntico) y se devuelven los pares
+    ``(índice de la consulta, índice del vecino)``. La propia consulta se
+    excluye de la lista de vecinos: calibrar contra uno mismo mediría
+    ``ncd(x, x)``, que no vale ``0`` y sesgaría ``d_ref``.
+
+    Parameters
+    ----------
+    index:
+        Índice por clase (:class:`ExactClassKnnIndex` o
+        :class:`FaissClassKnnIndex`).
+    E_train, y_train:
+        Embeddings ``(N_train, D)`` y etiquetas ``(N_train,)`` de *train*.
+    n_neighbors:
+        Vecinos por consulta (``>= 1``); se pide uno más al índice para poder
+        descartar la propia consulta.
+    max_samples:
+        Consultas muestreadas (``>= 1``).
+    seed:
+        Semilla del muestreo (determinista).
+
+    Returns
+    -------
+    list[tuple[int, int]]
+        Pares ``(consulta, vecino)`` en índices **globales** de *train*,
+        ordenados y sin repetir.
+
+    Examples
+    --------
+    >>> E = torch.nn.functional.normalize(
+    ...     torch.tensor([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0], [0.1, 0.9]]), dim=1
+    ... )
+    >>> y = torch.tensor([0, 0, 1, 1])
+    >>> pairs = calibration_pairs_knn(
+    ...     build_class_index("exact", E, y), E, y, n_neighbors=1, max_samples=4
+    ... )
+    >>> len(pairs), all(left != right for left, right in pairs)
+    (4, True)
+    """
+    labels = torch.as_tensor(y_train).detach().reshape(-1).long().cpu()
+    total = int(labels.numel())
+    if total == 0 or index.min_class_size == 0:
+        return []
+    take = max(1, min(int(max_samples), total))
+    rng = np.random.default_rng(int(seed))
+    sampled = np.sort(rng.choice(total, size=take, replace=False))
+    wanted = max(1, min(int(n_neighbors) + 1, index.min_class_size))
+    features = torch.as_tensor(E_train, dtype=torch.float32).cpu()
+
+    found: List[Tuple[int, int]] = []
+    for class_id in sorted({int(labels[int(position)]) for position in sampled}):
+        members = sampled[labels[sampled].numpy() == int(class_id)]
+        if members.size == 0:
+            continue
+        queries = features[torch.as_tensor(members, dtype=torch.long)]
+        ids, _ = index.search(queries, int(class_id), wanted)
+        for row, query_id in enumerate(members.tolist()):
+            neighbors = [
+                int(value)
+                for value in ids[row].tolist()
+                if int(value) != int(query_id)
+            ][: max(1, int(n_neighbors))]
+            found.extend((int(query_id), neighbor) for neighbor in neighbors)
+    return sorted(dict.fromkeys(found))
+
+
+def calibrate_compression_tau(
+    args: argparse.Namespace,
+    scorer: CompressionScorer,
+    E_train: torch.Tensor,
+    y_train: torch.Tensor,
+    knn_metric: str = "cosine",
+) -> Optional[Dict[str, Any]]:
+    """Ajusta ``tau`` según ``--calibrate-tau`` antes de evaluar (Fase 14).
+
+    Implementa la sección 3 de ``cline_docs/plan_fase14.md``:
+
+    ``none``
+        No toca nada (por defecto): ``tau`` queda en ``--affinity-tau``.
+    ``random``
+        :meth:`CompressionScorer.calibrate_tau` sobre las cadenas de *train*
+        (pares aleatorios, el protocolo de la Fase 13).
+    ``knn``
+        :meth:`CompressionScorer.calibrate_tau_from_pairs` sobre los pares
+        ``(consulta, vecino de su clase)`` de :func:`calibration_pairs_knn`:
+        calibra en el régimen **local** que realmente evalúa el PCNN.
+
+    Parameters
+    ----------
+    args:
+        ``argparse.Namespace`` con ``calibrate_tau``, ``calibrate_percentile``,
+        ``calibrate_target``, ``calibrate_samples``, ``calibrate_neighbors``
+        (``None`` = ``--pcnn-n``), ``knn_backend``, ``pcnn_n`` y ``seed``.
+    scorer:
+        Motor de compresión con el categorizador **ya ajustado**.
+    E_train, y_train:
+        Embeddings y etiquetas de *train* (base de la calibración).
+    knn_metric:
+        Similitud del índice de vecinos (``cosine``/``l2``).
+
+    Returns
+    -------
+    dict | None
+        Registro de la calibración (``tau_calibration`` + ``mode``) o ``None``
+        con ``--calibrate-tau none``.
+
+    Raises
+    ------
+    ValueError
+        Si el modo no está en :data:`VALID_CALIBRATION_MODES`.
+    RuntimeError
+        Si el categorizador del motor no está ajustado (no se pueden
+        discretizar los embeddings).
+
+    Examples
+    --------
+    >>> scorer = CompressionScorer("zstd", "ncd")
+    >>> args = argparse.Namespace(calibrate_tau="none")
+    >>> calibrate_compression_tau(
+    ...     args, scorer, torch.randn(4, 8), torch.tensor([0, 0, 1, 1])
+    ... ) is None
+    True
+    """
+    mode = str(getattr(args, "calibrate_tau", "none") or "none").strip().lower()
+    if mode not in VALID_CALIBRATION_MODES:
+        raise ValueError(
+            f"--calibrate-tau desconocido: {mode!r}; use "
+            f"{list(VALID_CALIBRATION_MODES)}."
+        )
+    if mode == "none":
+        return None
+    if not scorer.categorizer.fitted:
+        raise RuntimeError(
+            "El categorizador del motor no está ajustado: no se pueden "
+            "discretizar los embeddings de train para calibrar tau."
+        )
+
+    percentile = float(
+        getattr(args, "calibrate_percentile", DEFAULT_CALIBRATE_PERCENTILE)
+    )
+    target = float(getattr(args, "calibrate_target", DEFAULT_CALIBRATE_TARGET))
+    max_samples = int(getattr(args, "calibrate_samples", DEFAULT_CALIBRATE_SAMPLES))
+    seed = int(getattr(args, "seed", 0))
+    strings = scorer.encode(E_train)
+
+    if mode == "random":
+        scorer.calibrate_tau(
+            strings,
+            percentile=percentile,
+            max_samples=max_samples,
+            target_affinity=target,
+            seed=seed,
+        )
+    else:
+        neighbors = getattr(args, "calibrate_neighbors", None)
+        neighbors = int(args.pcnn_n) if neighbors is None else int(neighbors)
+        index = build_class_index(
+            str(getattr(args, "knn_backend", "auto")),
+            E_train,
+            y_train,
+            metric=knn_metric,
+        )
+        pairs = calibration_pairs_knn(
+            index,
+            E_train,
+            y_train,
+            n_neighbors=max(1, neighbors),
+            max_samples=max_samples,
+            seed=seed,
+        )
+        scorer.calibrate_tau_from_pairs(
+            [(strings[left], strings[right]) for left, right in pairs],
+            percentile=percentile,
+            target_affinity=target,
+            source="knn",
+        )
+        LOGGER.info(
+            "Calibración knn: %d pares (consulta, vecino de su clase) de %d "
+            "consultas de train | backend=%s",
+            len(pairs),
+            min(max_samples, int(torch.as_tensor(y_train).numel())),
+            index.backend,
+        )
+
+    record = dict(scorer.tau_calibration or {})
+    record["mode"] = mode
+    reference = record.get("distance_reference")
+    LOGGER.info(
+        "tau calibrado (%s): %.4f -> %.4f | d_ref=%s | afinidad objetivo=%.3f",
+        mode,
+        float(record.get("previous_tau", scorer.tau)),
+        float(scorer.tau),
+        "n/a" if reference is None else f"{float(reference):.4f}",
+        target,
+    )
+    return record
+
+
+def compression_payload(
+    scorer: CompressionScorer,
+    args: argparse.Namespace,
+    similarity_engine: str,
+    rerank_mode: str,
+    pcnn_section: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Contenido de ``compression.json`` con el **mapeo de afinidad** explícito.
+
+    Documenta la Fase 14 en el artefacto: ``affinity_mapping``, ``tau`` efectivo
+    y el bloque ``calibration`` (modo, percentil, afinidad objetivo, muestras y
+    vecinos usados) junto al diagnóstico crudo de
+    :attr:`CompressionScorer.tau_calibration`.
+    ``scripts/evaluate_experiments.py`` lee ``affinity_mapping`` y
+    ``tau_calibration`` de este mismo fichero.
+
+    Parameters
+    ----------
+    scorer:
+        Motor de compresión ya usado en la evaluación.
+    args:
+        ``argparse.Namespace`` con los flags ``--calibrate-*``.
+    similarity_engine, rerank_mode:
+        Motor y modo de re-ranking efectivos.
+    pcnn_section:
+        Bloque de trazabilidad del PCNN (``metrics.json``), si lo hay.
+
+    Returns
+    -------
+    dict
+        Diccionario listo para ``json.dumps`` (sin ``NaN``/``inf``).
+
+    Examples
+    --------
+    >>> scorer = CompressionScorer("zstd", "ncd", affinity_mapping="linear")
+    >>> args = argparse.Namespace(calibrate_tau="none")
+    >>> payload = compression_payload(scorer, args, "compression", "pcnn")
+    >>> payload["affinity_mapping"], payload["calibration"]["mode"]
+    ('linear', 'none')
+    """
+    calibration = dict(scorer.tau_calibration or {})
+    mode = str(getattr(args, "calibrate_tau", "none"))
+    neighbors = getattr(args, "calibrate_neighbors", None)
+    if neighbors is None and mode == "knn":
+        # ``--calibrate-neighbors`` vacío toma el valor de ``--pcnn-n``.
+        neighbors = getattr(args, "pcnn_n", None)
+    return {
+        "phase": 14,
+        "similarity_engine": str(similarity_engine),
+        "rerank_mode": str(rerank_mode),
+        "compressor": scorer.compressor_name,
+        "metric": scorer.metric,
+        "affinity_mapping": scorer.affinity_mapping,
+        "tau": float(scorer.tau),
+        "tau_calibration": calibration or {"applied": False, "source": "none"},
+        "calibration": {
+            "mode": mode,
+            "applied": bool(calibration.get("applied")),
+            "source": calibration.get("source", "none"),
+            "percentile": float(
+                getattr(args, "calibrate_percentile", DEFAULT_CALIBRATE_PERCENTILE)
+            ),
+            "target_affinity": float(
+                getattr(args, "calibrate_target", DEFAULT_CALIBRATE_TARGET)
+            ),
+            "max_samples": int(
+                getattr(args, "calibrate_samples", DEFAULT_CALIBRATE_SAMPLES)
+            ),
+            "n_neighbors": None if neighbors is None else int(neighbors),
+        },
+        "scorer": scorer.to_dict(include_train_lengths=True),
+        "cache": scorer.cache_stats(),
+        "categorizer": scorer.categorizer.to_dict(),
+        "pcnn": pcnn_section or {},
+    }
+
+
 def pcnn_candidate_classes(
     probabilities: torch.Tensor,
     k: int = DEFAULT_PCNN_K,
@@ -2878,6 +3244,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if str(args.categorizer).strip().lower() != "ternary":
         if not 2 <= int(args.n_bins) <= int(MAX_SYMBOLS):
             parser.error(f"--n-bins debe estar en [2, {MAX_SYMBOLS}].")
+    calibrate_mode = str(args.calibrate_tau).strip().lower()
+    if calibrate_mode != "none":
+        if engine != "compression":
+            parser.error(
+                "--calibrate-tau sólo aplica a --similarity-engine compression "
+                "(la red S no usa el mapeo distancia -> afinidad)."
+            )
+        if rerank_mode == "none":
+            parser.error(
+                "--calibrate-tau necesita un re-ranking activo (--rerank pcnn/"
+                "poe/sknn)."
+            )
+        if not 0.0 < float(args.calibrate_percentile) <= 100.0:
+            parser.error("--calibrate-percentile debe estar en (0, 100].")
+        if not 0.0 < float(args.calibrate_target) < 1.0:
+            parser.error("--calibrate-target debe estar en (0, 1).")
+        if int(args.calibrate_samples) < 2:
+            parser.error("--calibrate-samples debe ser >= 2.")
+        if args.calibrate_neighbors is not None and int(args.calibrate_neighbors) < 1:
+            parser.error("--calibrate-neighbors debe ser >= 1.")
 
     output_dir = resolve_output_dir(args.output_dir)
     log_file = setup_logging(output_dir)
@@ -2893,13 +3279,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if engine == "compression":
         LOGGER.info(
             "Compresión: %s | métrica=%s | categorizador=%s (%d bins) | "
-            "afinidad=%s (tau=%.2f)",
+            "afinidad=%s (tau=%.2f) | calibración=%s",
             args.compressor,
             info_metric,
             args.categorizer,
             int(args.n_bins),
             args.affinity_mapping,
             float(args.affinity_tau),
+            calibrate_mode,
         )
     elif info_metric is not None:
         LOGGER.warning(
@@ -2997,6 +3384,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scorer: Optional[CompressionScorer] = None
     pcnn_blocks: Optional[Dict[str, Any]] = None
     pcnn_section: Optional[Dict[str, Any]] = None
+    tau_calibration: Optional[Dict[str, Any]] = None
 
     if engine == "compression" and rerank_mode != "none":
         scorer = build_compression_scorer(
@@ -3007,6 +3395,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             affinity_mapping=args.affinity_mapping,
             tau=float(args.affinity_tau),
             train_features=E_train,
+        )
+        # Fase 14: calibración dinámica de tau ANTES de medir afinidades.
+        tau_calibration = calibrate_compression_tau(
+            args, scorer, E_train, y_train, knn_metric=knn_metric
         )
 
     comparator: Optional[torch.nn.Module] = None
@@ -3084,7 +3476,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     config_payload: Dict[str, Any] = {
         "version": __version__,
-        "phase": 12,
+        "phase": 14,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "output_dir": str(output_dir),
         "log_file": str(log_file),
@@ -3102,6 +3494,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "knn_metric": knn_metric,
         "info_metric": info_metric,
         "compressor": args.compressor if engine == "compression" else None,
+        "affinity_mapping": (
+            args.affinity_mapping if engine == "compression" else None
+        ),
+        "affinity_tau": (
+            float(scorer.tau) if scorer is not None else None
+        ),
+        "calibrate_tau": calibrate_mode,
+        "calibrate_percentile": float(args.calibrate_percentile),
+        "calibrate_target": float(args.calibrate_target),
+        "calibrate_samples": int(args.calibrate_samples),
+        "calibrate_neighbors": args.calibrate_neighbors,
+        "tau_calibration": tau_calibration,
         "args": {key: value for key, value in vars(args).items()},
     }
 
@@ -3133,17 +3537,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     extra_payloads: Dict[str, Any] = {}
     if scorer is not None:
-        extra_payloads["compression"] = {
-            "phase": 12,
-            "similarity_engine": engine,
-            "rerank_mode": rerank_mode,
-            "compressor": scorer.compressor_name,
-            "metric": scorer.metric,
-            "scorer": scorer.to_dict(include_train_lengths=True),
-            "cache": scorer.cache_stats(),
-            "categorizer": scorer.categorizer.to_dict(),
-            "pcnn": pcnn_section or {},
-        }
+        extra_payloads["compression"] = compression_payload(
+            scorer, args, engine, rerank_mode, pcnn_section
+        )
 
     paths = write_artifacts(
         output_dir,
@@ -3186,12 +3582,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     if scorer is not None:
         LOGGER.info(
-            "  motor   : %s (%s/%s) | caché=%s",
+            "  motor   : %s (%s/%s) | afinidad=%s tau=%.4f | caché=%s",
             engine,
             scorer.compressor_name,
             scorer.metric,
+            scorer.affinity_mapping,
+            float(scorer.tau),
             scorer.cache_stats(),
         )
+        if tau_calibration:
+            LOGGER.info(
+                "  calibración: modo=%s | d_ref=%.4f (p%.0f) | tau %.4f -> %.4f",
+                tau_calibration.get("mode"),
+                float(tau_calibration.get("distance_reference") or 0.0),
+                float(tau_calibration.get("percentile") or 0.0),
+                float(tau_calibration.get("previous_tau") or 0.0),
+                float(scorer.tau),
+            )
     LOGGER.info(
         "Artefactos en %s: %s", output_dir, ", ".join(p.name for p in paths.values())
     )

@@ -52,6 +52,12 @@ Notas
   y, por tanto, la **afinidad máxima**; con ``aggregation="concat"`` baja a
   ``~0.04``. Los umbrales absolutos de ``ncd`` deben calibrarse por compresor y
   por longitud, nunca asumirse.
+* La pendiente ``tau`` del mapeo ``exp`` se puede calibrar (Fases 13 y 14) con
+  dos entradas complementarias: :meth:`CompressionScorer.calibrate_tau` (pares
+  aleatorios del *train*) y
+  :meth:`CompressionScorer.calibrate_tau_from_pairs` (pares explícitos, p. ej.
+  ``consulta -> vecino más cercano``, el régimen **local** que ve el PCNN y el
+  que usa ``scripts/run_reranking.py --calibrate-tau knn``).
 """
 
 from __future__ import annotations
@@ -797,17 +803,9 @@ class CompressionScorer:
         >>> otro.calibrate_tau([])  # sin pares: tau intacto
         5.0
         """
-        percentile_value = float(percentile)
-        if not 0.0 < percentile_value <= 100.0:
-            raise ValueError(
-                f"percentile debe estar en (0, 100]; se recibió {percentile!r}."
-            )
-        target = float(target_affinity)
-        if not 0.0 < target < 1.0:
-            raise ValueError(
-                "target_affinity debe estar en (0, 1); se recibió "
-                f"{target_affinity!r}."
-            )
+        percentile_value, target = self._check_calibration_args(
+            percentile, target_affinity
+        )
         samples_limit = int(max_samples)
         if samples_limit < 2:
             raise ValueError(
@@ -834,16 +832,214 @@ class CompressionScorer:
             self.compute_distances(query, subset[position + 1 :])
             for position, query in enumerate(subset[:-1])
         ]
-        pairs = int(sum(chunk.size for chunk in chunks))
-        distances = np.concatenate(chunks) if chunks else np.empty(0)
+        return self._finish_calibration(
+            chunks,
+            percentile_value=percentile_value,
+            target=target,
+            apply=apply,
+            previous=previous,
+            samples=len(subset),
+            max_samples=samples_limit,
+            seed=int(seed),
+            source="random",
+        )
+
+    def calibrate_tau_from_pairs(
+        self,
+        pairs: Sequence[Sequence[CompressedLike]],
+        percentile: float = 95.0,
+        target_affinity: float = 0.05,
+        apply: bool = True,
+        source: str = "knn",
+    ) -> float:
+        """Calibra :attr:`tau` con los pares **explícitos** que se le pasan (Fase 14).
+
+        Complementa a :meth:`calibrate_tau`: en lugar de muestrear pares
+        aleatorios del *train*, mide las distancias de una lista de pares ya
+        elegida por el llamador. Es lo que necesita el modo
+        ``--calibrate-tau knn`` de ``scripts/run_reranking.py``, donde los pares
+        son ``(consulta, vecino más cercano de su misma clase)``: el régimen
+        **local** en el que el protocolo PCNN pide las afinidades, mucho más
+        estrecho que el de dos imágenes aleatorias del conjunto. Con el
+        percentil sobre pares aleatorios, ``d_ref`` (``0.440`` en la Fase 13)
+        quedaba por encima de la distancia típica consulta-vecino y el mapeo
+        ``exp`` aplastaba las afinidades del PCNN.
+
+        La pendiente se calcula igual que en :meth:`calibrate_tau`::
+
+            d_ref = percentil(distancias, percentile)
+            tau   = -ln(target_affinity) / d_ref
+
+        Parameters
+        ----------
+        pairs:
+            Secuencia de pares ``(x, y)`` de cadenas (o bytes); se mide
+            ``distance(x, y)`` en ese orden (``ncd`` no es simétrico, pero la
+            diferencia entre ``(x, y)`` e ``(y, x)`` es despreciable).
+        percentile:
+            Percentil de las distancias usado como referencia (``0 < p <= 100``).
+        target_affinity:
+            Afinidad objetivo en ``d_ref`` (``0 < a < 1``).
+        apply:
+            Si es ``True`` (por defecto) actualiza :attr:`tau`; si es ``False``
+            sólo calcula (útil para comparar pendientes sin alterar el motor).
+        source:
+            Etiqueta que se guarda en :attr:`tau_calibration` (``"knn"`` por
+            defecto) para auditar de dónde salieron los pares.
+
+        Returns
+        -------
+        float
+            ``tau`` calibrado, o el actual si no hay pares, si todas las
+            distancias son ``NaN`` o si ``d_ref`` es degenerado
+            (``<= TAU_REFERENCE_EPSILON``: compresor que no distingue entradas).
+
+        Raises
+        ------
+        ValueError
+            Si ``percentile``/``target_affinity`` están fuera de rango o si
+            algún elemento de ``pairs`` no tiene exactamente dos cadenas.
+
+        Examples
+        --------
+        >>> scorer = CompressionScorer("zstd", "ncd", affinity_mapping="exp")
+        >>> pairs = [("ABCDEFGH" * 8, "ABCDEFGH" * 8 + "IJ"),
+        ...          ("0123456789" * 6, "ABCDEFGH" * 8)]
+        >>> tau = scorer.calibrate_tau_from_pairs(pairs)
+        >>> scorer.tau == tau, scorer.tau_calibration["source"]
+        (True, 'knn')
+        >>> otro = CompressionScorer("zstd")
+        >>> otro.calibrate_tau_from_pairs([])  # sin pares: tau intacto
+        5.0
+        """
+        percentile_value, target = self._check_calibration_args(
+            percentile, target_affinity
+        )
+        previous = float(self.tau)
+        normalized: List[Tuple[str, str]] = []
+        for pair in pairs:
+            items = list(pair)
+            if len(items) != 2:
+                raise ValueError(
+                    "Cada par debe tener exactamente 2 cadenas; se recibió "
+                    f"{len(items)} elemento(s) en {pair!r}."
+                )
+            normalized.append((_as_text(items[0]), _as_text(items[1])))
+
+        if not normalized:
+            LOGGER.warning(
+                "calibrate_tau_from_pairs necesita al menos 1 par (se "
+                "recibieron 0); tau queda en %.4f.",
+                previous,
+            )
+            return previous
+
+        chunks: List[np.ndarray] = [
+            self.compute_distances(left, [right]) for left, right in normalized
+        ]
+        payloads = {text for pair in normalized for text in pair}
+        return self._finish_calibration(
+            chunks,
+            percentile_value=percentile_value,
+            target=target,
+            apply=apply,
+            previous=previous,
+            samples=len(payloads),
+            source=str(source) or "pairs",
+        )
+
+    @staticmethod
+    def _check_calibration_args(
+        percentile: float, target_affinity: float
+    ) -> Tuple[float, float]:
+        """Valida los hiperparámetros de calibración y los devuelve como ``float``.
+
+        Raises
+        ------
+        ValueError
+            Si ``percentile`` no está en ``(0, 100]`` o ``target_affinity`` no
+            está en ``(0, 1)``.
+
+        Examples
+        --------
+        >>> CompressionScorer._check_calibration_args(95, 0.05)
+        (95.0, 0.05)
+        """
+        percentile_value = float(percentile)
+        if not 0.0 < percentile_value <= 100.0:
+            raise ValueError(
+                f"percentile debe estar en (0, 100]; se recibió {percentile!r}."
+            )
+        target = float(target_affinity)
+        if not 0.0 < target < 1.0:
+            raise ValueError(
+                "target_affinity debe estar en (0, 1); se recibió "
+                f"{target_affinity!r}."
+            )
+        return percentile_value, target
+
+    def _finish_calibration(
+        self,
+        chunks: Sequence[np.ndarray],
+        *,
+        percentile_value: float,
+        target: float,
+        apply: bool,
+        previous: float,
+        samples: int,
+        max_samples: Optional[int] = None,
+        seed: Optional[int] = None,
+        source: str = "random",
+    ) -> float:
+        """Núcleo común de :meth:`calibrate_tau` y :meth:`calibrate_tau_from_pairs`.
+
+        Reúne las distancias de ``chunks``, toma el percentil pedido como
+        ``d_ref`` y convierte ``-ln(target) / d_ref`` en :attr:`tau` (si
+        ``apply``). Deja siempre el diagnóstico en :attr:`tau_calibration`,
+        incluido el campo ``source`` (``"random"`` o ``"knn"``) que permite
+        auditar de dónde salieron los pares medidos.
+
+        Examples
+        --------
+        >>> scorer = CompressionScorer("zstd", "ncd", affinity_mapping="exp")
+        >>> tau = scorer._finish_calibration(
+        ...     [np.array([0.25, 0.50])],
+        ...     percentile_value=100.0, target=0.05, apply=True,
+        ...     previous=5.0, samples=2,
+        ... )
+        >>> bool(np.isclose(tau, -np.log(0.05) / 0.5))
+        True
+        """
+        flat = [np.asarray(chunk, dtype=np.float64) for chunk in chunks]
+        flat = [chunk for chunk in flat if chunk.size]
+        pairs = int(sum(chunk.size for chunk in flat))
+        distances = (
+            np.concatenate(flat) if flat else np.empty(0, dtype=np.float64)
+        )
         finite = distances[np.isfinite(distances)]
         if finite.size == 0:
             LOGGER.warning(
-                "calibrate_tau: las %d distancias de la muestra son todas NaN; "
-                "tau queda en %.4f.",
+                "calibrate_tau(%s): las %d distancias de la muestra son todas "
+                "NaN; tau queda en %.4f.",
+                source,
                 pairs,
                 previous,
             )
+            self.tau_calibration = {
+                "applied": False,
+                "tau": previous,
+                "previous_tau": previous,
+                "percentile": percentile_value,
+                "target_affinity": target,
+                "distance_reference": None,
+                "distance_min": None,
+                "distance_mean": None,
+                "distance_max": None,
+                "distances": 0,
+                "pairs": pairs,
+                "samples": int(samples),
+                "source": source,
+            }
             return previous
 
         reference = float(np.percentile(finite, percentile_value))
@@ -854,16 +1050,17 @@ class CompressionScorer:
                 self.tau = tau
         else:
             LOGGER.warning(
-                "calibrate_tau: la distancia p%.0f de la muestra es %.3e "
+                "calibrate_tau(%s): la distancia p%.0f de la muestra es %.3e "
                 "(<= %.3e), el compresor no distingue las entradas; tau queda "
                 "en %.4f.",
+                source,
                 percentile_value,
                 reference,
                 TAU_REFERENCE_EPSILON,
                 previous,
             )
 
-        self.tau_calibration = {
+        record: Dict[str, Any] = {
             "applied": bool(apply),
             "tau": tau,
             "previous_tau": previous,
@@ -875,21 +1072,26 @@ class CompressionScorer:
             "distance_max": float(finite.max()),
             "distances": int(finite.size),
             "pairs": pairs,
-            "samples": len(subset),
-            "max_samples": samples_limit,
-            "seed": int(seed),
+            "samples": int(samples),
+            "source": source,
         }
+        if max_samples is not None:
+            record["max_samples"] = int(max_samples)
+        if seed is not None:
+            record["seed"] = int(seed)
+        self.tau_calibration = record
         LOGGER.info(
-            "calibrate_tau(%s/%s): d_ref(p%.0f)=%.4f -> tau=%.3f "
+            "calibrate_tau(%s/%s, %s): d_ref(p%.0f)=%.4f -> tau=%.3f "
             "(antes %.3f, %d pares de %d muestras%s).",
             self.compressor_name,
             self.metric,
+            source,
             percentile_value,
             reference,
             tau,
             previous,
             finite.size,
-            len(subset),
+            int(samples),
             "" if apply else ", sin aplicar",
         )
         return tau
@@ -1443,9 +1645,71 @@ def smoke_test_scorer(
         raise AssertionError(f"calibrate_tau aceptó {bad_call}")
     print("  OK guardas: muestra < 2, percentile/target_affinity/max_samples")
 
+    print("\n=== 9. Calibración sobre pares explícitos (Fase 14) ===")
+    pairs = [
+        (query, candidate)
+        for query in left_strings[:4]
+        for candidate in candidate_list[:4]
+    ]
+    pair_scorer = CompressionScorer("zstd", "ncd", affinity_mapping="exp")
+    pair_scorer.categorizer = categorizer
+    pair_tau = pair_scorer.calibrate_tau_from_pairs(pairs)
+    pair_record = pair_scorer.tau_calibration
+    assert pair_record is not None and pair_record["source"] == "knn", pair_record
+    assert pair_record["pairs"] == len(pairs), (pair_record["pairs"], len(pairs))
+    assert pair_record["distances"] == len(pairs), pair_record["distances"]
+    assert np.isfinite(pair_tau) and pair_tau > 0.0, pair_tau
+    assert np.isclose(
+        pair_tau, -np.log(pair_record["target_affinity"])
+        / pair_record["distance_reference"]
+    ), pair_tau
+    assert "max_samples" not in pair_record and "seed" not in pair_record
     print(
-        "\nTodos los chequeos de las Fases 11 y 13 (motor de compresión y "
-        "calibración de tau) pasaron correctamente."
+        f"  {len(pairs)} pares locales: d_ref(p{pair_record['percentile']:.0f})="
+        f"{pair_record['distance_reference']:.4f} "
+        f"[{pair_record['distance_min']:.4f}, "
+        f"{pair_record['distance_max']:.4f}] -> tau={pair_tau:.3f}"
+    )
+
+    pair_dry = CompressionScorer("zstd", "ncd", affinity_mapping="exp")
+    pair_dry.categorizer = categorizer
+    assert np.isclose(
+        pair_dry.calibrate_tau_from_pairs(pairs, apply=False), pair_tau
+    ), "apply=False alteró el resultado"
+    assert pair_dry.tau == DEFAULT_AFFINITY_TAU, pair_dry.tau
+    assert pair_dry.tau_calibration["applied"] is False
+    for bad_pairs in ([], [("solo-una",)]):
+        try:
+            pair_dry.calibrate_tau_from_pairs(bad_pairs)
+        except ValueError:
+            continue
+        assert not bad_pairs, (
+            f"calibrate_tau_from_pairs aceptó un par mal formado: {bad_pairs}"
+        )
+    empty_scorer = CompressionScorer("zstd", "ncd", affinity_mapping="exp")
+    assert empty_scorer.calibrate_tau_from_pairs([]) == DEFAULT_AFFINITY_TAU
+    print(
+        "  OK sin pares -> tau intacto | par mal formado -> ValueError | "
+        f"apply=False deja tau={pair_dry.tau:.3f} y reporta {pair_tau:.3f}"
+    )
+    refined = CompressionScorer("zstd", "ncd", affinity_mapping="exp")
+    refined.categorizer = categorizer
+    random_tau = refined.calibrate_tau(candidate_list)
+    random_record = dict(refined.tau_calibration or {})
+    local_tau = refined.calibrate_tau_from_pairs(pairs)
+    local_record = dict(refined.tau_calibration or {})
+    print(
+        f"  pares aleatorios (d_ref={random_record['distance_reference']:.4f}) "
+        f"-> tau={random_tau:.3f} | pares locales "
+        f"(d_ref={local_record['distance_reference']:.4f}) -> "
+        f"tau={local_tau:.3f}"
+    )
+    assert local_record["source"] == "knn" and random_record["source"] == "random"
+
+    print(
+        "\nTodos los chequeos de las Fases 11, 13 y 14 (motor de compresión y "
+        "calibración de tau sobre pares aleatorios y locales) pasaron "
+        "correctamente."
     )
     return {
         "separating": separating,
