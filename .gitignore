@@ -7,3 +7,4 @@ __pycache__/
 papers/
 cline_docs/
 referencias_codigo/
+build/
