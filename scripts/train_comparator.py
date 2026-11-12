@@ -656,6 +656,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
+    parser.add_argument("--arch", default="jumbo", help="Arquitectura del modelo")
+
     model = parser.add_argument_group("modelos")
     model.add_argument(
         "--classifier-ckpt",
@@ -1225,6 +1227,7 @@ def build_comparator_model(
         (típicamente por un ``--size`` distinto al de la Fase 4).
     """
     comparator = build_comparator(
+        arch=args.arch,
         size=args.size,
         hidden=int(args.comparator_hidden),
         cross_attn_depth=int(args.cross_attn_depth),

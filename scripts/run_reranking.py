@@ -189,6 +189,8 @@ from src.models import (  # noqa: E402
     JUMBO_CONFIGS,
     NUM_CLASSES,
     build_jumbo,
+    build_model,
+    VALID_ARCHS,
 )
 from src.trainer import load_checkpoint, resolve_device, set_seed  # noqa: E402
 
@@ -565,6 +567,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     architecture = parser.add_argument_group("arquitectura")
+    architecture.add_argument(
+        "--arch",
+        default="jumbo",
+        choices=list(VALID_ARCHS),
+        help="Arquitectura del clasificador.",
+    )
     architecture.add_argument(
         "--size",
         default="base",
@@ -2913,6 +2921,7 @@ def build_metrics_payload(
 # --------------------------------------------------------------------------- #
 def load_classifier_model(
     classifier_ckpt: Union[str, Path],
+    arch: str,
     size: str,
     device: torch.device,
 ) -> Tuple[torch.nn.Module, Dict[str, Any]]:
@@ -2931,7 +2940,7 @@ def load_classifier_model(
         ``torch`` se re-emite con la pista de que ``--size`` debe coincidir con
         el entrenamiento.
     """
-    model = build_jumbo(size=size, num_classes=NUM_CLASSES, device=device)
+    model = build_model(arch=arch, num_classes=NUM_CLASSES, size=size, device=device)
     try:
         metadata = load_checkpoint(classifier_ckpt, model, device=device)
     except (FileNotFoundError, KeyError, RuntimeError) as exc:
@@ -3311,7 +3320,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     model, classifier_meta = load_classifier_model(
-        args.classifier_ckpt, args.size, device
+        args.classifier_ckpt, args.arch, args.size, device
     )
     dim = embedding_dim(model)
 

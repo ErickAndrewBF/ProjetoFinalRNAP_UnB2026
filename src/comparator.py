@@ -65,7 +65,7 @@ import torch.nn as nn
 from einops import rearrange
 
 from .dataset import IMAGENET_MEAN, IMAGENET_STD, IMAGE_SIZE
-from .models import JUMBO_CONFIGS, Jumbo, build_jumbo, get_jumbo_config
+from .models import JUMBO_CONFIGS, Jumbo, build_model, get_jumbo_config, VALID_ARCHS
 
 # --------------------------------------------------------------------------- #
 # 1. Constantes
@@ -459,6 +459,7 @@ class CrossViTComparator(nn.Module):
 
     def __init__(
         self,
+        arch: str = "jumbo",
         size: str = "base",
         hidden: int = DEFAULT_HEAD_HIDDEN,
         cross_attn_depth: int = DEFAULT_CROSS_ATTN_DEPTH,
@@ -474,27 +475,22 @@ class CrossViTComparator(nn.Module):
         **backbone_overrides: Any,
     ) -> None:
         super().__init__()
+        self.arch = str(arch).strip().lower()
 
         if hidden <= 0:
             raise ValueError(f"hidden debe ser positivo, se recibió {hidden!r}.")
         if cross_attn_depth <= 0:
-            raise ValueError(
-                f"cross_attn_depth debe ser >= 1, se recibió {cross_attn_depth!r}."
-            )
+            raise ValueError(f"cross_attn_depth debe ser >= 1, se recibió {cross_attn_depth!r}.")
         if "num_classes" in backbone_overrides:
-            raise ValueError(
-                "num_classes no se puede sobrescribir: el backbone sólo aporta "
-                "forward_features y la cabeza comparadora fija 2 decisiones "
-                f"{PAIR_CLASSES}."
-            )
+            raise ValueError("num_classes no se puede sobrescribir.")
 
-        config = get_jumbo_config(size, num_classes=NUM_DECISIONS)
-        unknown = sorted(set(backbone_overrides) - set(config))
-        if unknown:
-            raise ValueError(
-                f"Overrides de backbone desconocidos para el tamaño {size!r}: "
-                f"{unknown}. Claves válidas: {sorted(config)}."
-            )
+        if self.arch == "jumbo":
+            config = get_jumbo_config(size, num_classes=NUM_DECISIONS)
+            unknown = sorted(set(backbone_overrides) - set(config))
+            if unknown:
+                raise ValueError(f"Overrides desconocidos para {size!r}: {unknown}")
+        elif backbone_overrides:
+            raise ValueError("Backbones timm no aceptan sobrescrituras de configuración.")
 
         self.size = size
         self.hidden = int(hidden)
@@ -505,13 +501,15 @@ class CrossViTComparator(nn.Module):
         self.head_dropout = float(head_dropout)
         self.num_classes = NUM_DECISIONS
 
-        # Backbone compartido (siamés): una única instancia para x1 y x2.
-        self.backbone: Jumbo = build_jumbo(
-            size,
+        # Backbone dinámico: Jumbo o TimmViTWrapper
+        self.backbone = build_model(
+            arch=self.arch,
+            size=size,
             num_classes=NUM_DECISIONS,
-            pretrained_path=pretrained_path,
+            pretrained=False,
+            pretrained_path=pretrained_path if self.arch == "jumbo" else None,
             device=None,
-            **backbone_overrides,
+            **backbone_overrides
         )
 
         self.embed_dim = int(self.backbone.embed_dim)
@@ -520,19 +518,13 @@ class CrossViTComparator(nn.Module):
         self.num_patches = int(self.backbone.grid_size[0] * self.backbone.grid_size[1])
         self.feature_dim = 2 * self.jumbo_dim
 
-        self.cross_attn = nn.ModuleList(
-            [
-                CrossAttentionBlock(
-                    self.embed_dim,
-                    num_heads=self.cross_attn_heads,
-                    dim_head=self.cross_attn_dim_head,
-                    dropout=self.dropout,
-                    kv_include_self=kv_include_self,
-                    pre_norm=pre_norm,
-                )
-                for _ in range(self.cross_attn_depth)
-            ]
-        )
+        self.cross_attn = nn.ModuleList([
+            CrossAttentionBlock(
+                self.embed_dim, num_heads=self.cross_attn_heads,
+                dim_head=self.cross_attn_dim_head, dropout=self.dropout,
+                kv_include_self=kv_include_self, pre_norm=pre_norm,
+            ) for _ in range(self.cross_attn_depth)
+        ])
 
         self.head = nn.Sequential(
             nn.LayerNorm(self.feature_dim),
@@ -545,7 +537,6 @@ class CrossViTComparator(nn.Module):
         self.freeze_backbone = bool(freeze_backbone)
         if self.freeze_backbone:
             self.freeze()
-
         if device is not None:
             self.to(device)
 
@@ -738,6 +729,7 @@ class CrossViTComparator(nn.Module):
 # 5. Factoría (plan, sección 6)
 # --------------------------------------------------------------------------- #
 def build_comparator(
+    arch: str = "jumbo",
     size: str = "base",
     hidden: int = DEFAULT_HEAD_HIDDEN,
     cross_attn_depth: int = DEFAULT_CROSS_ATTN_DEPTH,
@@ -798,6 +790,7 @@ def build_comparator(
     torch.Size([1, 2])
     """
     return CrossViTComparator(
+        arch=arch,
         size=size,
         hidden=hidden,
         cross_attn_depth=cross_attn_depth,

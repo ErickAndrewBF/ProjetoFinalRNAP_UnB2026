@@ -336,6 +336,7 @@ def build_comparator_model(
         re-emite con la pista de qué banderas revisar).
     """
     comparator = build_comparator(
+        arch=args.arch,
         size=args.size,
         hidden=args.comparator_hidden,
         cross_attn_depth=args.cross_attn_depth,
@@ -1039,6 +1040,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+
+    parser.add_argument("--arch", default="jumbo", help="Arquitectura del modelo")
 
     models = parser.add_argument_group("modelos")
     models.add_argument(
