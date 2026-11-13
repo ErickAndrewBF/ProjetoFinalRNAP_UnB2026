@@ -9,3 +9,4 @@ cline_docs/
 .clinerules/
 referencias_codigo/
 build/
+.clineignore

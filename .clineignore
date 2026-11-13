@@ -1,9 +1,0 @@
-src/cbnn/cpp_core/**
-src/cbnn/extensions/**
-src/cbnn/compressors/**
-src/cbnn/sequentials/**
-**/*.pyx
-**/*.cpp
-**/*.c
-**/*.h
-**/*.so
