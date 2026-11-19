@@ -10,3 +10,4 @@ cline_docs/
 referencias_codigo/
 build/
 .clineignore
+weights/
