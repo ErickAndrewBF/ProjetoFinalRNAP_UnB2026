@@ -132,13 +132,40 @@ def fgccdb_group_matrix(ds: TephritidaeDataset) -> np.ndarray:
     return ds.group_matrix.astype(np.float64)
 
 
-def _fgccdb_weight_matrix(group: np.ndarray) -> np.ndarray:
-    group = np.asarray(group, dtype=np.float64)
-    active = group > 0
-    n_per_row = group.sum(axis=1, keepdims=True)
-    prob = n_per_row / (group + WEIGHT_EPS) * active
-    return prob / (group + WEIGHT_EPS) * active
+def _fgccdb_weight_matrix(group: np.ndarray, max_ratio: float = 15.0) -> np.ndarray:
+    """Implementa exactamente las Ecuaciones (2), (3) y (4) de FG-CCDB (Zhao & Zhang, ICLR 2026):
+    - J = M / N
+    - P_{:,j} = J_{:,j} / sum_i(J_{i,j})   (distribución condicional por clase, Ec. 2)
+    - q_i = sum_j(J_{i,j})                 (distribución marginal del sesgo, Ec. 2)
+    - W_{i,j} = q_i / P_{i,j}              (peso del modo, Ec. 3)
+    - w_{i,j} = W_{i,j} / M_{i,j}          (peso por muestra, Ec. 4)
+    Con amortiguación de ratio máximo (max_ratio) para evitar inanición de la clase mayoritaria en Scratch.
+    """
+    M = np.asarray(group, dtype=np.float64)
+    active = M > 0
+    total = float(M.sum())
+    if total <= 0:
+        return np.ones_like(M, dtype=np.float64)
 
+    # Ec. (2): Matriz conjunta J, condicional por columna P y marginal por fila q
+    J = M / total
+    col_sums = J.sum(axis=0, keepdims=True)
+    P = np.where(active, J / np.maximum(col_sums, WEIGHT_EPS), 0.0)
+    q = J.sum(axis=1, keepdims=True)
+
+    # Ec. (3) y (4): W_{i,j} = q_i / P_{i,j}  ;  w_{i,j} = W_{i,j} / M_{i,j}
+    W_mode = np.where(active, q / np.maximum(P, WEIGHT_EPS), 0.0)
+    w_sample = np.where(active, W_mode / np.maximum(M, 1.0), 0.0)
+
+    # Normalizar para que el peso mínimo activo sea 1.0 y acotar ratios extremos en entrenamiento Scratch
+    valid_w = w_sample[active]
+    if valid_w.size > 0:
+        min_w = float(valid_w.min())
+        if min_w > 0:
+            w_sample = np.where(active, w_sample / min_w, 0.0)
+        if max_ratio is not None and float(max_ratio) > 1.0:
+            w_sample = np.where(active, np.minimum(w_sample, float(max_ratio)), 0.0)
+    return w_sample
 
 def fgccdb_group_weight_matrix(ds: TephritidaeDataset) -> np.ndarray:
     return _fgccdb_weight_matrix(fgccdb_group_matrix(ds))
@@ -153,6 +180,10 @@ def _mst_mode_codes(
     ds: TephritidaeDataset, mode_assignment: Optional[np.ndarray] = None
 ) -> np.ndarray:
     if mode_assignment is None:
+        # Si no se pasa una asignación externa, usa las sesiones reales del dataset
+        # (si hay >=2 sesiones) en lugar de colapsar a una matriz diagonal por clase.
+        if int(ds.n_sessions) >= 2:
+            return ds.session_idx_array.astype(np.int64, copy=True)
         return ds.class_array.astype(np.int64, copy=True)
     codes = np.asarray(mode_assignment, dtype=np.int64).reshape(-1)
     if codes.size != ds.n_samples or np.any(codes < 0):

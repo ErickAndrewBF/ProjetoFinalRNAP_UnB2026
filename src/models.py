@@ -290,6 +290,33 @@ JUMBO_CONFIGS: Dict[str, Dict[str, Any]] = {
     for size, (embed_dim, num_heads, J) in _SIZE_SPECS.items()
 }
 
+JUMBO_HF_URLS: Dict[str, str] = {
+    size: f"https://huggingface.co/antofuller/jumbo/resolve/main/jumbo_{size}.pth"
+    for size in _SIZE_SPECS
+}
+DEFAULT_WEIGHTS_DIR: Path = Path(__file__).resolve().parents[1] / "weights" / "jumbo"
+
+
+def resolve_jumbo_pretrained_path(
+    size: str, pretrained_path: Optional[Union[str, Path]] = None
+) -> Path:
+    """Devuelve la ruta local de los pesos de Jumbo; si no existe, los descarga de HuggingFace."""
+    if pretrained_path is not None:
+        path = Path(pretrained_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"No existe el archivo de pesos Jumbo: '{path}'.")
+        return path
+
+    if size not in JUMBO_HF_URLS:
+        raise ValueError(f"No hay URL de HuggingFace para Jumbo size={size!r}.")
+
+    DEFAULT_WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
+    target = DEFAULT_WEIGHTS_DIR / f"jumbo_{size}.pth"
+    if not target.is_file():
+        url = JUMBO_HF_URLS[size]
+        LOGGER.info("Descargando pesos pre-entrenados de Jumbo-%s desde %s ...", size, url)
+        torch.hub.download_url_to_file(url, str(target), progress=True)
+    return target
 
 def get_jumbo_config(size: str = "base", num_classes: int = NUM_CLASSES) -> Dict[str, Any]:
     if size not in JUMBO_CONFIGS:
@@ -303,12 +330,14 @@ def load_pretrained_weights(model: Jumbo, pretrained_path: Union[str, Path]) -> 
     for key in HEAD_KEYS:
         state_dict.pop(key, None)
     model.load_state_dict(state_dict, strict=False)
+    LOGGER.info("Pesos pre-entrenados de Jumbo cargados desde: %s", path)
     return model
 
 
 def build_jumbo(
     size: str = "base",
     num_classes: int = NUM_CLASSES,
+    pretrained: bool = False,
     pretrained_path: Optional[Union[str, Path]] = None,
     device: Optional[DeviceLike] = None,
     **overrides: Any,
@@ -318,8 +347,9 @@ def build_jumbo(
     num_classes = int(config.pop("num_classes"))
     J = int(config.pop("J"))
     model = Jumbo(J=J, device=device, num_classes=num_classes, **config)
-    if pretrained_path is not None:
-        load_pretrained_weights(model, pretrained_path)
+    if pretrained or pretrained_path is not None:
+        resolved_path = resolve_jumbo_pretrained_path(size, pretrained_path)
+        load_pretrained_weights(model, resolved_path)
     return model
 
 
@@ -351,15 +381,8 @@ def _create_timm_backbone(
             timm.create_model(model_name, pretrained=False, num_classes=num_classes),
             False,
         )
-    try:
-        model = timm.create_model(model_name, pretrained=True, num_classes=num_classes)
-        return model, True
-    except Exception as exc:
-        LOGGER.warning("Fallo descarga timm (%s); entrenando desde cero.", exc)
-        return (
-            timm.create_model(model_name, pretrained=False, num_classes=num_classes),
-            False,
-        )
+    model = timm.create_model(model_name, pretrained=True, num_classes=num_classes)
+    return model, True
 
 
 class TimmViTWrapper(nn.Module):
@@ -478,16 +501,20 @@ def build_model(
         return build_jumbo(
             size=size,
             num_classes=num_classes,
+            pretrained=pretrained,
             pretrained_path=pretrained_path,
             device=device,
             **overrides,
         )
+    
+    model = None
     if key in TIMM_VIT_ALIASES:
-        return TimmViTWrapper(
-            key, pretrained=pretrained, num_classes=num_classes, device=device
-        )
-    if key in TIMM_CNN_ALIASES:
-        return TimmCNNWrapper(
-            key, pretrained=pretrained, num_classes=num_classes, device=device
-        )
-    raise ValueError(f"Arquitectura desconocida: {arch!r}. Opciones: {list(VALID_ARCHS)}")
+        model = TimmViTWrapper(key, pretrained=pretrained, num_classes=num_classes, device=device)
+    elif key in TIMM_CNN_ALIASES:
+        model = TimmCNNWrapper(key, pretrained=pretrained, num_classes=num_classes, device=device)
+    else:
+        raise ValueError(f"Arquitectura desconocida: {arch!r}. Opciones: {list(VALID_ARCHS)}")
+
+    if pretrained_path is not None:
+        load_pretrained_weights(model, pretrained_path)
+    return model

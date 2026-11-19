@@ -22,13 +22,13 @@ CSV_COLUMNS: Tuple[str, ...] = (
     "calibrated_tau", "n_candidates", "n_test", "acc1", "acc_af", "acc_cc",
     "delta_vs_classifier", "delta_vs_knn", "best_knn",
     "classifier_acc1", "best_knn_acc1", "mean_affinity",
-    "pcnn_seconds", "smoke", "timestamp",
+    "knn_seconds", "pcnn_seconds", "smoke", "timestamp",
 )
 
 NUMERIC_COLUMNS: Tuple[str, ...] = (
     "k_classes", "n_neighbors", "calibrated_tau", "n_candidates", "n_test",
     "acc1", "acc_af", "acc_cc", "delta_vs_classifier", "delta_vs_knn",
-    "classifier_acc1", "best_knn_acc1", "mean_affinity", "pcnn_seconds",
+    "classifier_acc1", "best_knn_acc1", "mean_affinity", "knn_seconds", "pcnn_seconds",
 )
 
 INTEGER_COLUMNS: Tuple[str, ...] = ("k_classes", "n_neighbors", "n_candidates", "n_test")
@@ -36,6 +36,7 @@ INTEGER_COLUMNS: Tuple[str, ...] = ("k_classes", "n_neighbors", "n_candidates", 
 DISPLAY_COLUMNS: Tuple[str, ...] = (
     "run_name", "engine", "compressor", "metric", "rerank",
     "n_neighbors", "acc1", "acc_af", "acc_cc", "delta_vs_classifier",
+    "knn_seconds", "pcnn_seconds",
 )
 
 
@@ -119,6 +120,7 @@ def extract_run_record(run_dir: Path) -> Optional[Dict[str, Any]]:
         "classifier_acc1": _as_float(classifier.get("acc1")),
         "best_knn_acc1": best_knn_acc1,
         "mean_affinity": _as_float(accuracy.get("mean_affinity")),
+        "knn_seconds": _as_float(knn.get("seconds")),
         "pcnn_seconds": _as_float(pcnn.get("seconds")),
         "smoke": bool(config.get("smoke", False)),
         "timestamp": str(config.get("timestamp") or ""),
@@ -133,8 +135,8 @@ def format_cell(column: str, value: Any) -> str:
         return str(value)
     if column in INTEGER_COLUMNS:
         return str(int(num))
-    if column in ("calibrated_tau", "pcnn_seconds"):
-        return f"{num:.3f}"
+    if column in ("calibrated_tau", "pcnn_seconds", "knn_seconds"):
+        return f"{num:.4f}" if column == "knn_seconds" and num < 0.01 else f"{num:.3f}"
     return f"{num:.2f}"
 
 
@@ -194,15 +196,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     records = [r for r in (extract_run_record(d) for d in run_dirs) if r is not None]
     frame = pd.DataFrame(records)
     if not frame.empty and args.sort_by in frame.columns:
-        if args.sort_by in NUMERIC_COLUMNS:
-            frame[args.sort_by] = pd.to_numeric(frame[args.sort_by], errors="coerce")
-        frame = frame.sort_values(by=args.sort_by, ascending=bool(args.ascending), kind="stable", na_position="last")
+        for col in NUMERIC_COLUMNS:
+            if col in frame.columns:
+                frame[col] = pd.to_numeric(frame[col], errors="coerce")
+        if args.sort_by == "acc1" and "pcnn_seconds" in frame.columns and not args.ascending:
+            frame = frame.sort_values(by=["acc1", "pcnn_seconds"], ascending=[False, True], kind="stable", na_position="last")
+        else:
+            frame = frame.sort_values(by=args.sort_by, ascending=bool(args.ascending), kind="stable", na_position="last")
         records = frame.where(pd.notna(frame), None).to_dict("records")
 
     csv_path = write_csv(records, Path(args.csv) if args.csv else outputs_dir / "summary_evaluation.csv")
     md_path = write_markdown(records, Path(args.markdown) if args.markdown else outputs_dir / "summary_evaluation.md")
+    # Limpiamos los nans para el JSON
+    clean_records = [{k: v for k, v in r.items() if not (isinstance(v, float) and np.isnan(v))} for r in records]
     json_path = Path(args.json_out) if args.json_out else outputs_dir / "summary_evaluation.json"
-    json_path.write_text(json.dumps({"count": len(records), "runs": records}, indent=2, default=str), encoding="utf-8")
+    json_path.write_text(json.dumps({"count": len(clean_records), "runs": clean_records}, indent=2, default=str), encoding="utf-8")
 
     if not args.quiet and records:
         top = records[0]

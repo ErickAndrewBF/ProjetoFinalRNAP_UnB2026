@@ -214,43 +214,8 @@ def to_affinity(
     distances: Sequence[float],
     mapping: str = "linear",
     tau: float = DEFAULT_AFFINITY_TAU,
+    d_floor: float = 0.0,
 ) -> np.ndarray:
-    """Mapea distancias a afinidades en ``[0, 1]`` (mayor = más parecido).
-
-    Primero se recortan las distancias a ``[0, MAX_DISTANCE]`` (las ``ncd``
-    pueden salir negativas o ``> 1`` en cadenas cortas) y los ``NaN`` se tratan
-    como la distancia máxima, de modo que un par que el compresor no pudo medir
-    recibe afinidad ``0.0``.
-
-    Parameters
-    ----------
-    distances:
-        Distancias informacionales (``ncd``/``cdm``/``clm``).
-    mapping:
-        ``"linear"`` (``1 - d``), ``"exp"`` (``exp(-tau * d)``) o ``"inverse"``
-        (``1 / (1 + d)``). Ver :data:`VALID_AFFINITY_MAPPINGS`.
-    tau:
-        Pendiente del mapeo exponencial.
-
-    Returns
-    -------
-    numpy.ndarray
-        Afinidades ``float64`` recortadas a ``[0, 1]``.
-
-    Raises
-    ------
-    ValueError
-        Si ``mapping`` no es válido.
-
-    Examples
-    --------
-    >>> to_affinity([0.0, 1.0, 2.0], "linear")
-    array([1., 0., 0.])
-    >>> to_affinity([0.0, 0.5, 1.0], "inverse").round(4).tolist()
-    [1.0, 0.6667, 0.5]
-    >>> to_affinity([np.nan], "linear")
-    array([0.])
-    """
     mapping_key = str(mapping).strip().lower()
     if mapping_key not in VALID_AFFINITY_MAPPINGS:
         raise ValueError(
@@ -259,16 +224,27 @@ def to_affinity(
         )
 
     values = np.asarray(distances, dtype=np.float64)
+    finite_mask = np.isfinite(values)
     clipped = np.clip(np.nan_to_num(values, nan=MAX_DISTANCE), 0.0, MAX_DISTANCE)
+
     if mapping_key == "exp":
-        affinities = np.exp(-float(tau) * clipped)
+        # Escala invariante a la longitud del embedding (D=384 vs D=1344):
+        # Mide la pérdida relativa de compresión respecto al mejor candidato (1 - d_min)
+        if np.any(finite_mask):
+            d_min_local = float(np.min(clipped[finite_mask]))
+            headroom = max(1.0 - d_min_local, 1e-3)
+            rel_dist = np.maximum(0.0, clipped - d_min_local) / headroom
+        else:
+            rel_dist = clipped
+        # Acotamos tau a un rango estable [1.0, 8.0] para evitar colapsos numéricos
+        eff_tau = float(np.clip(tau, 1.0, 8.0))
+        affinities = np.exp(-eff_tau * rel_dist)
+        affinities = np.where(finite_mask, affinities, 0.0)
     elif mapping_key == "inverse":
         affinities = 1.0 / (1.0 + clipped)
     else:  # linear
         affinities = 1.0 - clipped
     return np.clip(np.asarray(affinities, dtype=np.float64), 0.0, 1.0)
-
-
 
 
 # --------------------------------------------------------------------------- #
@@ -363,6 +339,7 @@ class CompressionScorer:
             )
         self.affinity_mapping: str = mapping_key
         self.tau: float = float(tau)
+        self.d_floor: float = 0.0
 
         self.categorizer: DeepEmbeddingCategorizer = (
             categorizer
@@ -667,7 +644,7 @@ class CompressionScorer:
         mapping = (
             self.affinity_mapping if affinity_mapping is None else affinity_mapping
         )
-        return to_affinity(distances, mapping=mapping, tau=self.tau)
+        return to_affinity(distances, mapping=mapping, tau=self.tau, d_floor=self.d_floor)
 
     def compute_distance_matrix(
         self,
@@ -733,7 +710,7 @@ class CompressionScorer:
         distances = self.compute_distance_matrix(
             queries, candidates, candidate_lengths
         )
-        return to_affinity(distances, mapping=mapping, tau=self.tau)
+        return to_affinity(distances, mapping=mapping, tau=self.tau, d_floor=self.d_floor)
 
     # -- calibración de la afinidad (Fase 13) ------------------------------ #
     def calibrate_tau(
@@ -987,113 +964,59 @@ class CompressionScorer:
         apply: bool,
         previous: float,
         samples: int,
+        source: str = "random",
         max_samples: Optional[int] = None,
         seed: Optional[int] = None,
-        source: str = "random",
     ) -> float:
-        """Núcleo común de :meth:`calibrate_tau` y :meth:`calibrate_tau_from_pairs`.
-
-        Reúne las distancias de ``chunks``, toma el percentil pedido como
-        ``d_ref`` y convierte ``-ln(target) / d_ref`` en :attr:`tau` (si
-        ``apply``). Deja siempre el diagnóstico en :attr:`tau_calibration`,
-        incluido el campo ``source`` (``"random"`` o ``"knn"``) que permite
-        auditar de dónde salieron los pares medidos.
-
-        Examples
-        --------
-        >>> scorer = CompressionScorer("zstd", "ncd", affinity_mapping="exp")
-        >>> tau = scorer._finish_calibration(
-        ...     [np.array([0.25, 0.50])],
-        ...     percentile_value=100.0, target=0.05, apply=True,
-        ...     previous=5.0, samples=2,
-        ... )
-        >>> bool(np.isclose(tau, -np.log(0.05) / 0.5))
-        True
-        """
-        flat = [np.asarray(chunk, dtype=np.float64) for chunk in chunks]
-        flat = [chunk for chunk in flat if chunk.size]
-        pairs = int(sum(chunk.size for chunk in flat))
-        distances = (
-            np.concatenate(flat) if flat else np.empty(0, dtype=np.float64)
-        )
-        finite = distances[np.isfinite(distances)]
-        if finite.size == 0:
-            LOGGER.warning(
-                "calibrate_tau(%s): las %d distancias de la muestra son todas "
-                "NaN; tau queda en %.4f.",
-                source,
-                pairs,
-                previous,
-            )
-            self.tau_calibration = {
-                "applied": False,
-                "tau": previous,
-                "previous_tau": previous,
-                "percentile": percentile_value,
-                "target_affinity": target,
-                "distance_reference": None,
-                "distance_min": None,
-                "distance_mean": None,
-                "distance_max": None,
-                "distances": 0,
-                "pairs": pairs,
-                "samples": int(samples),
-                "source": source,
-            }
+        """Consolida las distancias muestreadas, calcula tau acotado y actualiza el estado."""
+        valid_chunks = [np.asarray(c, dtype=np.float64).ravel() for c in chunks if len(c) > 0]
+        if not valid_chunks:
             return previous
 
-        reference = float(np.percentile(finite, percentile_value))
-        tau = previous
-        if reference > TAU_REFERENCE_EPSILON:
-            tau = float(-np.log(target) / reference)
-            if apply:
-                self.tau = tau
-        else:
-            LOGGER.warning(
-                "calibrate_tau(%s): la distancia p%.0f de la muestra es %.3e "
-                "(<= %.3e), el compresor no distingue las entradas; tau queda "
-                "en %.4f.",
-                source,
-                percentile_value,
-                reference,
-                TAU_REFERENCE_EPSILON,
-                previous,
-            )
+        arr = np.concatenate(valid_chunks)
+        arr = arr[np.isfinite(arr)]
+        arr = arr[(arr >= 0.0) & (arr <= MAX_DISTANCE)]
+        if arr.size == 0:
+            return previous
 
-        record: Dict[str, Any] = {
-            "applied": bool(apply),
+        d_min = float(np.min(arr))
+        d_median = float(np.median(arr))
+        d_ref = float(np.percentile(arr, percentile_value))
+
+        # Margen relativo respecto al mejor par (invariante a D=384 vs D=1344)
+        headroom = max(1.0 - d_min, 1e-3)
+        rel_spread = max((d_ref - d_min) / headroom, 0.05)
+
+        if rel_spread <= TAU_REFERENCE_EPSILON:
+            return previous
+
+        raw_tau = float(-np.log(target) / rel_spread)
+        tau = float(np.clip(raw_tau, 1.5, 6.0))
+
+        calibration_info: Dict[str, Any] = {
             "tau": tau,
+            "raw_tau": raw_tau,
             "previous_tau": previous,
+            "d_min": d_min,
+            "d_median": d_median,
+            "d_ref": d_ref,
+            "rel_spread": rel_spread,
             "percentile": percentile_value,
             "target_affinity": target,
-            "distance_reference": reference,
-            "distance_min": float(finite.min()),
-            "distance_mean": float(finite.mean()),
-            "distance_max": float(finite.max()),
-            "distances": int(finite.size),
-            "pairs": pairs,
+            "n_pairs": int(arr.size),
             "samples": int(samples),
             "source": source,
+            "applied": bool(apply),
         }
         if max_samples is not None:
-            record["max_samples"] = int(max_samples)
+            calibration_info["max_samples"] = int(max_samples)
         if seed is not None:
-            record["seed"] = int(seed)
-        self.tau_calibration = record
-        LOGGER.info(
-            "calibrate_tau(%s/%s, %s): d_ref(p%.0f)=%.4f -> tau=%.3f "
-            "(antes %.3f, %d pares de %d muestras%s).",
-            self.compressor_name,
-            self.metric,
-            source,
-            percentile_value,
-            reference,
-            tau,
-            previous,
-            finite.size,
-            int(samples),
-            "" if apply else ", sin aplicar",
-        )
+            calibration_info["seed"] = int(seed)
+
+        self.tau_calibration = calibration_info
+        if apply:
+            self.tau = tau
+            self.d_floor = d_min
         return tau
 
     # -- integración con el categorizador --------------------------------- #

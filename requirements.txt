@@ -27,4 +27,6 @@ tensorboard>=2.14
 pandas>=2.0
 faiss-cpu>=1.7.4
 Cython>=3.0.0
-huggingface_hub<1.0  # Para compatibilidad con timm 1.0.12 (Fase 9)
+opencv-python-headless>=4.9.0
+datasets>=2.19.0
+huggingface_hub>=0.24.0

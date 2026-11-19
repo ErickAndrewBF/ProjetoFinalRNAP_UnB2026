@@ -175,6 +175,8 @@ def build_inference_datasets(
 
 
 def embedding_dim(model: torch.nn.Module) -> int:
+    if type(model).__name__ == "TimmCNNWrapper":
+        return int(model.embed_dim)
     return int((int(getattr(model, "J", 1)) + 1) * int(model.embed_dim))
 
 
@@ -188,12 +190,16 @@ def extract_embeddings(
     model.eval()
     device = torch.device(next(model.parameters()).device if device is None else device)
     J = int(getattr(model, "J", 1))
+    is_cnn = type(model).__name__ == "TimmCNNWrapper"
 
     embeddings, labels, logits_list = [], [], []
     for images, targets in loader:
         images = images.to(device, non_blocking=True)
         z = model.forward_features(images)
-        features = torch.cat([z[:, :J].flatten(1), z[:, J:].mean(dim=1)], dim=1)
+        if is_cnn:
+            features = z[:, J:].mean(dim=1)
+        else:
+            features = torch.cat([z[:, :J].flatten(1), z[:, J:].mean(dim=1)], dim=1)
         embeddings.append(F.normalize(features, p=2, dim=1).float().cpu())
         labels.append(targets.reshape(-1).long().cpu())
         if collect_logits:
@@ -424,26 +430,48 @@ def pcnn_affinities_comparator(
     return affinities
 
 
+# def compression_affinities(
+#     scorer: CompressionScorer, E_test: torch.Tensor, E_train: torch.Tensor, neighbors: torch.Tensor
+# ) -> torch.Tensor:
+#     neighbors = torch.as_tensor(neighbors).detach().long().cpu()
+#     shape = tuple(int(v) for v in neighbors.shape)
+#     flat = neighbors.reshape(shape[0], -1)
+#     train_strings = scorer.encode(E_train)
+#     train_lengths = scorer.precompute_train_lengths(train_strings)
+#     query_strings = scorer.encode(E_test)
+
+#     matrix = torch.zeros(flat.shape, dtype=torch.float32)
+#     for i in range(flat.size(0)):
+#         row_ids = [int(j) for j in flat[i].tolist()]
+#         cands = [train_strings[j] for j in row_ids]
+#         affs = scorer.compute_affinities(
+#             query_strings[i], cands, candidate_lengths=train_lengths[np.asarray(row_ids, dtype=np.intp)]
+#         )
+#         matrix[i] = torch.from_numpy(np.asarray(affs, dtype=np.float32))
+#     return matrix.reshape(shape)
+
 def compression_affinities(
     scorer: CompressionScorer, E_test: torch.Tensor, E_train: torch.Tensor, neighbors: torch.Tensor
 ) -> torch.Tensor:
     neighbors = torch.as_tensor(neighbors).detach().long().cpu()
     shape = tuple(int(v) for v in neighbors.shape)
     flat = neighbors.reshape(shape[0], -1)
+
     train_strings = scorer.encode(E_train)
-    train_lengths = scorer.precompute_train_lengths(train_strings)
     query_strings = scorer.encode(E_test)
+
+    # Solo pre-calculamos C(y) para los índices únicos de train que FAISS realmente seleccionó
+    unique_train_ids = torch.unique(flat).tolist()
+    for uid in unique_train_ids:
+        scorer._safe_length(train_strings[int(uid)])
 
     matrix = torch.zeros(flat.shape, dtype=torch.float32)
     for i in range(flat.size(0)):
         row_ids = [int(j) for j in flat[i].tolist()]
         cands = [train_strings[j] for j in row_ids]
-        affs = scorer.compute_affinities(
-            query_strings[i], cands, candidate_lengths=train_lengths[np.asarray(row_ids, dtype=np.intp)]
-        )
+        affs = scorer.compute_affinities(query_strings[i], cands)
         matrix[i] = torch.from_numpy(np.asarray(affs, dtype=np.float32))
     return matrix.reshape(shape)
-
 
 def pcnn_candidate_classes(probabilities: torch.Tensor, k: int = DEFAULT_PCNN_K) -> Tuple[torch.Tensor, torch.Tensor]:
     probabilities = torch.as_tensor(probabilities).detach().float().cpu()
@@ -678,8 +706,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     conf_classifier, pred_classifier = probabilities.max(dim=1)
     classifier_report = classification_metrics(pred_classifier, y_test, class_names=report_class_names)
 
+    t0_knn = time.perf_counter()
     scores = blockwise_scores(E_test, E_train, metric=knn_metric, block_size=int(args.score_block_size))
     neighbors = rank_neighbors(scores, int(args.n_candidates))
+    knn_time_sec = time.perf_counter() - t0_knn
     k_values = sorted({int(k) for k in args.k_values})
     knn_overall, knn_per_class = compute_knn_accuracy(
         neighbors, y_train, y_test, k_values, num_classes=num_classes, class_names=report_class_names
@@ -771,7 +801,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "correct": classifier_report.get("correct"),
             "total": classifier_report.get("total"),
         },
-        "knn": {k: _round_optional(v) for k, v in knn_overall.items()},
+        "knn": {**{k: _round_optional(v) for k, v in knn_overall.items()}, "seconds": round(knn_time_sec, 4)},
         "knn_per_class": knn_per_class,
         "rerank": rerank_section,
         "pcnn": pcnn_section or {},

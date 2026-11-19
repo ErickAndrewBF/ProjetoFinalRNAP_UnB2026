@@ -14,14 +14,14 @@ DATASETS=(
 
 # Arquitecturas a comparar en las tablas del Paper Q1: "ARCH SIZE LR"
 MODELS=(
-    "resnet50 base 1e-4"
-    "vit_tiny tiny 1e-4"
-    "vit_base base 5e-5"
+    "vit_tiny tiny 3e-4"
+    "vit_base base 1e-4"
+    "resnet50 base 3e-4"
     "jumbo small 1e-4"
 )
 
-EPOCHS_C=30
-EPOCHS_S=30
+EPOCHS_C=60
+EPOCHS_S=50
 PAIRS_PER_EPOCH=12000
 
 COMPRESSORS=("zstd" "lzma" "bz2" "brotli" "zlib")

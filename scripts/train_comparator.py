@@ -5,7 +5,6 @@ import json
 import logging
 import random
 import sys
-from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -28,22 +27,19 @@ from src.comparator import (
     DEFAULT_HEAD_HIDDEN,
     NUM_DECISIONS,
     PAIR_CLASSES,
-    SAME_INDEX,
     build_comparator,
 )
 from src.dataset import TephritidaeDataset, build_transforms
-from src.models import JUMBO_CONFIGS, VALID_ARCHS
+from src.models import JUMBO_CONFIGS, VALID_ARCHS, build_model
 from src.trainer import (
     VALID_MONITOR_MODES,
     VALID_MONITORS,
     VALID_SCHEDULERS,
     TrainConfig,
     Trainer,
-    best_epoch,
     build_optimizer,
     build_scheduler,
     load_checkpoint,
-    monitor_key,
     resolve_device,
     resolve_output_dir,
     set_seed,
@@ -56,9 +52,7 @@ DEFAULT_POSITIVE_RATIO: float = 0.5
 
 
 class PairDataset(Dataset):
-    """Generador de pares (x1, x2) para entrenar S.
-    Soporta tanto muestreo aleatorio como Hard Negatives guiados por k-NN (Sección 3.4.3 del Paper 1).
-    """
+    """Generador de pares (x1, x2) para entrenar S (Sección 3.4.3 del Paper 1)."""
     SAME_LABEL: float = 0.0
     DIFFERENT_LABEL: float = 1.0
 
@@ -164,40 +158,59 @@ class ComparatorTrainer(Trainer):
 
 @torch.no_grad()
 def build_hard_pair_pools(
-    backbone: nn.Module, dataset: TephritidaeDataset, device: torch.device, top_q: int = 10, batch_size: int = 32
+    classifier: nn.Module, dataset: TephritidaeDataset, device: torch.device, top_q: int = 10, batch_size: int = 32
 ) -> Tuple[Dict[int, List[int]], Dict[int, List[int]]]:
-    """Implementa la Sección 3.4.3 del Paper 1: muestreo de pares positivos y negativos duros vía k-NN."""
-    backbone.eval()
+    """Implementa exactamente la Figura 4 y Sección 3.4.3 del Paper 1:
+    - Pares positivos: Q vecinos más cercanos dentro de la misma clase ground-truth.
+    - Pares negativos duros: 1er vecino más cercano de cada clase no-GT dentro de las Top-Q clases predichas por C(x).
+    """
+    classifier.eval()
     eval_ds = TephritidaeDataset(root=dataset.root, transform=build_transforms(train=False))
     loader = DataLoader(eval_ds, batch_size=batch_size, shuffle=False, num_workers=4)
-    J = int(getattr(backbone, "J", 1))
-    embs = []
+    J = int(getattr(classifier, "J", 1))
+    embs, logits_list = [], []
     for imgs, _ in loader:
-        z = backbone.forward_features(imgs.to(device))
+        imgs = imgs.to(device, non_blocking=True)
+        z = classifier.forward_features(imgs)
         feat = torch.cat([z[:, :J].flatten(1), z[:, J:].mean(dim=1)], dim=1)
         embs.append(F.normalize(feat, p=2, dim=1).cpu())
+        logits_list.append(classifier.forward_head(z).float().cpu())
+
     E = torch.cat(embs, dim=0)
+    logits = torch.cat(logits_list, dim=0)
     y = torch.as_tensor(dataset.class_array, dtype=torch.long)
-    sim = E @ E.t()
-    sim.fill_diagonal_(-float("inf"))
+    n_classes = int(dataset.n_classes)
+    q = max(1, min(int(top_q), n_classes))
+
+    class_indices = {c: torch.nonzero(y == c, as_tuple=False).reshape(-1) for c in range(n_classes)}
+    top_q_preds = torch.topk(logits, k=q, dim=1).indices  # (N, Q)
 
     pos_pool: Dict[int, List[int]] = {}
     neg_pool: Dict[int, List[int]] = {}
-    q = max(1, int(top_q))
+
     for i in range(len(dataset)):
-        same_mask = y == y[i]
-        diff_mask = ~same_mask
-        if int(same_mask.sum()) > 0:
-            s_same = sim[i].clone()
-            s_same[~same_mask] = -float("inf")
-            k_pos = min(q, int(same_mask.sum()))
-            pos_pool[i] = torch.topk(s_same, k_pos).indices.tolist()
-        if int(diff_mask.sum()) > 0:
-            s_diff = sim[i].clone()
-            s_diff[~diff_mask] = -float("inf")
-            k_neg = min(q, int(diff_mask.sum()))
-            neg_pool[i] = torch.topk(s_diff, k_neg).indices.tolist()
-    LOGGER.info("Hard Mining (Paper 1 Sec 3.4.3) completado: Q=%d vecinos duros por muestra.", q)
+        gt = int(y[i])
+        e_i = E[i]
+
+        same_idx = class_indices[gt]
+        same_idx = same_idx[same_idx != i]
+        if same_idx.numel() > 0:
+            sims = E[same_idx] @ e_i
+            k_pos = min(q, int(same_idx.numel()))
+            pos_pool[i] = same_idx[torch.topk(sims, k_pos).indices].tolist()
+
+        hard_negs: List[int] = []
+        for pred_c in top_q_preds[i].tolist():
+            if int(pred_c) == gt:
+                continue
+            cand_idx = class_indices[int(pred_c)]
+            if cand_idx.numel() > 0:
+                best_nn = cand_idx[torch.argmax(E[cand_idx] @ e_i)]
+                hard_negs.append(int(best_nn))
+        if hard_negs:
+            neg_pool[i] = hard_negs
+
+    LOGGER.info("Hard Mining Paper 1 (Fig. 4) listo: Q=%d | pos=%d | neg=%d", q, len(pos_pool), len(neg_pool))
     return pos_pool, neg_pool
 
 
@@ -219,6 +232,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     arch.add_argument("--cross-attn-dim-head", type=int, default=DEFAULT_CROSS_ATTN_DIM_HEAD)
     arch.add_argument("--head-dropout", type=float, default=DEFAULT_HEAD_DROPOUT)
     arch.add_argument("--attn-dropout", type=float, default=0.0)
+    arch.add_argument(
+        "--freeze-backbone",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Congelar el extractor de C (--no-freeze-backbone afina todo S como en Apéndice B.6 del Paper 1).",
+    )
 
     data = parser.add_argument_group("datos y muestreo de pares")
     data.add_argument("--data-root", default="data/processed")
@@ -228,8 +247,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     data.add_argument("--pairs-per-epoch", type=int, default=None)
     data.add_argument("--val-pairs", type=int, default=None)
     data.add_argument("--no-pair-swap", action="store_true")
-    data.add_argument("--pair-sampling", default="hard", choices=("random", "hard"), help="'hard' usa los k-NN más cercanos (Paper 1 Sec 3.4.3); 'random' muestrea al azar.")
-    data.add_argument("--top-q", type=int, default=10, help="Top-Q vecinos para hard mining (Paper 1 usa Q=10).")
+    data.add_argument("--pair-sampling", default="hard", choices=("random", "hard"))
+    data.add_argument("--top-q", type=int, default=10)
     data.add_argument("--use-val", action=argparse.BooleanOptionalAction, default=True)
     data.add_argument("--val-fallback-to-test", action="store_true")
 
@@ -264,9 +283,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     set_seed(int(args.seed))
     device = resolve_device(args.device)
-    data_root = (REPO_ROOT / args.data_root).resolve() if not Path(args.data_root).is_absolute() else Path(args.data_root).resolve()
+    data_root = (
+        (REPO_ROOT / args.data_root).resolve()
+        if not Path(args.data_root).is_absolute()
+        else Path(args.data_root).resolve()
+    )
 
     train_dataset = TephritidaeDataset(root=str(data_root / "train"), transform=build_transforms(train=True))
+    num_classes = int(args.num_classes) if args.num_classes is not None else int(train_dataset.n_classes)
+
     val_dir = data_root / "val"
     if not args.use_val:
         val_dataset = None
@@ -279,71 +304,146 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         LOGGER.info("Split 'val' no disponible: entrenando S sin validación.")
         val_dataset = None
 
-    comparator = build_comparator(
-        arch=args.arch, size=args.size, hidden=int(args.comparator_hidden),
-        cross_attn_depth=int(args.cross_attn_depth), cross_attn_heads=int(args.cross_attn_heads),
-        cross_attn_dim_head=int(args.cross_attn_dim_head), dropout=float(args.attn_dropout),
-        head_dropout=float(args.head_dropout), freeze_backbone=True, device=device,
-    )
-
-    # Cargar pesos del backbone de C ignorando la cabeza de clasificación (que puede tener 2 o 200 clases)
+    # 1. Cargar el clasificador C completo (con su cabeza) para el muestreo Top-Q de Hard Negatives
     ckpt_path = Path(args.classifier_ckpt).expanduser()
-    raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    state_dict = dict(raw_ckpt.get("model_state_dict", raw_ckpt))
-    for k in list(state_dict.keys()):
-        if k.startswith(("head.", "model.head.", "model.fc.")):
-            state_dict.pop(k, None)
-    comparator.backbone.load_state_dict(state_dict, strict=False)
-    comparator.freeze()
+    classifier = build_model(
+        arch=args.arch, num_classes=num_classes, size=args.size, pretrained=False, device=device
+    )
+    load_checkpoint(ckpt_path, classifier, device=device)
+    classifier.eval()
 
     pos_pool = neg_pool = None
     if args.pair_sampling == "hard":
-        pos_pool, neg_pool = build_hard_pair_pools(comparator.backbone, train_dataset, device, top_q=args.top_q)
+        pos_pool, neg_pool = build_hard_pair_pools(
+            classifier, train_dataset, device, top_q=int(args.top_q), batch_size=int(args.batch_size)
+        )
+
+    # 2. Construir S y copiar los pesos del extractor desde C (descartando la cabeza de C)
+    comparator = build_comparator(
+        arch=args.arch,
+        size=args.size,
+        hidden=int(args.comparator_hidden),
+        cross_attn_depth=int(args.cross_attn_depth),
+        cross_attn_heads=int(args.cross_attn_heads),
+        cross_attn_dim_head=int(args.cross_attn_dim_head),
+        dropout=float(args.attn_dropout),
+        head_dropout=float(args.head_dropout),
+        freeze_backbone=bool(args.freeze_backbone),
+        device=device,
+    )
+
+    state_dict = {
+        k: v
+        for k, v in classifier.state_dict().items()
+        if not k.startswith(("head.", "model.head.", "model.fc."))
+    }
+    comparator.backbone.load_state_dict(state_dict, strict=False)
+    if args.freeze_backbone:
+        comparator.freeze()
+    else:
+        comparator.unfreeze()
+
+    del classifier
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     train_pairs = PairDataset(
-        train_dataset, pairs_per_epoch=args.pairs_per_epoch, seed=args.seed,
-        swap=not args.no_pair_swap, deterministic=False,
-        hard_positives=pos_pool, hard_negatives=neg_pool,
+        train_dataset,
+        pairs_per_epoch=args.pairs_per_epoch,
+        seed=args.seed,
+        swap=not args.no_pair_swap,
+        deterministic=False,
+        hard_positives=pos_pool,
+        hard_negatives=neg_pool,
     )
     train_loader = PairEpochLoader(
-        DataLoader(train_pairs, batch_size=int(args.batch_size), shuffle=False, drop_last=True, num_workers=int(args.num_workers), pin_memory=bool(args.pin_memory)),
+        DataLoader(
+            train_pairs,
+            batch_size=int(args.batch_size),
+            shuffle=False,
+            drop_last=True,
+            num_workers=int(args.num_workers),
+            pin_memory=bool(args.pin_memory),
+        ),
         train_pairs,
     )
 
     val_loader = None
     if val_dataset is not None:
         val_pairs = PairDataset(
-            val_dataset, pairs_per_epoch=args.val_pairs or 2 * len(val_dataset),
-            seed=args.seed + 1, swap=False, deterministic=True,
+            val_dataset,
+            pairs_per_epoch=args.val_pairs or 2 * len(val_dataset),
+            seed=args.seed + 1,
+            swap=False,
+            deterministic=True,
         )
         val_loader = PairEpochLoader(
-            DataLoader(val_pairs, batch_size=int(args.batch_size), shuffle=False, drop_last=False, num_workers=int(args.num_workers), pin_memory=bool(args.pin_memory)),
+            DataLoader(
+                val_pairs,
+                batch_size=int(args.batch_size),
+                shuffle=False,
+                drop_last=False,
+                num_workers=int(args.num_workers),
+                pin_memory=bool(args.pin_memory),
+            ),
             val_pairs,
         )
 
     optimizer = build_optimizer(comparator, lr=float(args.lr), weight_decay=float(args.weight_decay))
-    scheduler = build_scheduler(optimizer, total_epochs=int(args.epochs), warmup_epochs=int(args.warmup_epochs), min_lr=float(args.min_lr), name=args.scheduler)
+    scheduler = build_scheduler(
+        optimizer,
+        total_epochs=int(args.epochs),
+        warmup_epochs=int(args.warmup_epochs),
+        min_lr=float(args.min_lr),
+        name=args.scheduler,
+    )
     criterion = nn.BCEWithLogitsLoss()
 
     config = TrainConfig(
-        epochs=int(args.epochs), batch_size=int(args.batch_size), num_workers=int(args.num_workers),
-        sampler_mode=f"pairs_{args.pair_sampling}", pin_memory=bool(args.pin_memory), lr=float(args.lr),
-        weight_decay=float(args.weight_decay), warmup_epochs=int(args.warmup_epochs), min_lr=float(args.min_lr),
-        grad_clip_norm=float(args.grad_clip_norm), scheduler=args.scheduler, monitor=args.monitor,
-        monitor_mode=args.monitor_mode or "auto", save_freq=int(args.save_freq), seed=int(args.seed),
-        device=str(device), tensorboard=bool(args.tensorboard), amp=bool(args.amp),
+        epochs=int(args.epochs),
+        batch_size=int(args.batch_size),
+        num_workers=int(args.num_workers),
+        sampler_mode=f"pairs_{args.pair_sampling}",
+        pin_memory=bool(args.pin_memory),
+        lr=float(args.lr),
+        weight_decay=float(args.weight_decay),
+        warmup_epochs=int(args.warmup_epochs),
+        min_lr=float(args.min_lr),
+        grad_clip_norm=float(args.grad_clip_norm),
+        scheduler=args.scheduler,
+        monitor=args.monitor,
+        monitor_mode=args.monitor_mode or "auto",
+        save_freq=int(args.save_freq),
+        seed=int(args.seed),
+        device=str(device),
+        tensorboard=bool(args.tensorboard),
+        amp=bool(args.amp),
     )
 
     trainer = ComparatorTrainer(comparator, device, criterion, optimizer, scheduler, config=config)
     history, best_metric = trainer.fit(train_loader, val_loader, output_dir)
 
     metrics_payload = {
-        "run": {"monitor": config.monitor, "monitor_mode": config.monitor_mode, "epochs": len(history), "best_metric": best_metric},
-        "pairs": {"train_per_epoch": len(train_pairs), "val": 0 if val_loader is None else len(val_loader.dataset), "sampling": args.pair_sampling},
+        "run": {
+            "monitor": config.monitor,
+            "monitor_mode": config.monitor_mode,
+            "epochs": len(history),
+            "best_metric": best_metric,
+        },
+        "pairs": {
+            "train_per_epoch": len(train_pairs),
+            "val": 0 if val_loader is None else len(val_loader.dataset),
+            "sampling": args.pair_sampling,
+        },
         "history": list(history),
     }
-    (output_dir / "metrics.json").write_text(json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    (output_dir / "config.json").write_text(json.dumps({"args": vars(args), "train_config": config.to_dict()}, indent=2, ensure_ascii=False), encoding="utf-8")
+    (output_dir / "metrics.json").write_text(
+        json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    (output_dir / "config.json").write_text(
+        json.dumps({"args": vars(args), "train_config": config.to_dict()}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     return 0
 
 
