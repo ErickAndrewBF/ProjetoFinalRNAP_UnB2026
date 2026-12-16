@@ -19,7 +19,7 @@ class SmazCompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_smaz_string_compressors import (
+            from ..extensions.brute_force.bruteforce_smaz_string_compressors import (
                 smaz_string_compress,
                 smaz_string_decompress,
             )

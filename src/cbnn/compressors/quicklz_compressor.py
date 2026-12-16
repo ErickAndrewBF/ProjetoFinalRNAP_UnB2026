@@ -19,7 +19,7 @@ class QuicklzCompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_quicklz_string_compressors import (
+            from ..extensions.brute_force.bruteforce_quicklz_string_compressors import (
                 quicklz_string_compress,
                 quicklz_string_decompress,
             )

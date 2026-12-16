@@ -20,7 +20,7 @@ class SnappyCompressor(BaseCompressor):
 
         try:
             # import snappy
-            from ..extensions.bruteforce_snappy_string_compressors import (
+            from ..extensions.brute_force.bruteforce_snappy_string_compressors import (
                 snappy_string_compress,
                 snappy_string_decompress,
             )

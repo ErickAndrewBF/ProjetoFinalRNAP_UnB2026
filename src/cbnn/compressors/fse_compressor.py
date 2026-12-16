@@ -19,7 +19,7 @@ class FSECompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_fse_string_compressors import (
+            from ..extensions.brute_force.bruteforce_fse_string_compressors import (
                 fse_string_compress,
                 fse_string_decompress,
             )

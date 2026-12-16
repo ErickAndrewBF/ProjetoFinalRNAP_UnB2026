@@ -19,7 +19,7 @@ class ZstdCompressor(BaseCompressor):
 
         try:
             # Importamos desde tu extensión Cython compilada
-            from ..extensions.bruteforce_zstd_string_compressors import (
+            from ..extensions.brute_force.bruteforce_zstd_string_compressors import (
                 zstd_string_compress,
                 zstd_string_decompress,
             )

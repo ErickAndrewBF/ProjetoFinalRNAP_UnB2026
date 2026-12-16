@@ -179,6 +179,13 @@ _CBNN_API: Tuple[str, ...] = (
     "compute_compression_distances",
     "concatenate_with_space",
     "create_compressor",
+    "AVAILABLE_BKTREES",
+    "AVAILABLE_SEQUENTIALS",
+    "BKTREE_REGISTRY",
+    "BKTreeWrapper",
+    "SEQUENTIAL_REGISTRY",
+    "VALID_BKTREE_METRICS",
+    "create_bktree",
 )
 
 #: Nombres públicos re-exportados desde :mod:`src.compression_scorer`

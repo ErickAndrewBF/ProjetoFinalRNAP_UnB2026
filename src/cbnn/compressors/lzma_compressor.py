@@ -19,7 +19,7 @@ class LzmaCompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_lzma_string_compressors import (
+            from ..extensions.brute_force.bruteforce_lzma_string_compressors import (
                 lzma_string_compress,
                 lzma_string_decompress,
             )

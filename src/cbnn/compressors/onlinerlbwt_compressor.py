@@ -19,7 +19,7 @@ class OnlineRLBWTCompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_onlinerlbwt_string_compressors import (
+            from ..extensions.brute_force.bruteforce_onlinerlbwt_string_compressors import (
                 onlinerlbwt_string_compress,
                 onlinerlbwt_string_decompress,
             )

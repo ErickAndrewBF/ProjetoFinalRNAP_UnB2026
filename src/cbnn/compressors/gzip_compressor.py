@@ -19,7 +19,7 @@ class GzipCompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_gzip_string_compressors import (
+            from ..extensions.brute_force.bruteforce_gzip_string_compressors import (
                 gzip_string_compress,
                 gzip_string_decompress,
             )

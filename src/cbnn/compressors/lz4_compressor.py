@@ -19,7 +19,7 @@ class Lz4Compressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_lz4_string_compressors import (
+            from ..extensions.brute_force.bruteforce_lz4_string_compressors import (
                 lz4_string_compress,
                 lz4_string_decompress,
             )

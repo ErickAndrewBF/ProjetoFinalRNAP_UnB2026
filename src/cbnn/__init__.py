@@ -29,6 +29,14 @@ from typing import Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
 
+from .bktree import (
+    AVAILABLE_BKTREES,
+    BKTREE_REGISTRY,
+    BKTreeWrapper,
+    VALID_BKTREE_METRICS,
+    create_bktree,
+)
+
 from .sequentials import (
     AbstractSequential,
     DamerauLevenshteinSequential,
@@ -80,10 +88,6 @@ EXPECTED_COMPRESSORS: Tuple[str, ...] = (
     "snappy",
     "zlib",
     "zstd",
-    "damerau_levenshtein",
-    "jaro_winkler",
-    "levenshtein",
-    "simon_white",
 )
 
 COMPRESSOR_REGISTRY: Dict[str, Type[BaseCompressor]] = {
@@ -104,12 +108,16 @@ COMPRESSOR_REGISTRY: Dict[str, Type[BaseCompressor]] = {
     "snappy": SnappyCompressor,
     "zlib": ZlibCompressor,
     "zstd": ZstdCompressor,
+}
+
+SEQUENTIAL_REGISTRY = {
     "damerau_levenshtein": DamerauLevenshteinSequential,
     "jaro_winkler": JaroWinklerSequential,
     "levenshtein": LevenshteinSequential,
     "simon_white": SimonWhiteSequential,
 }
 
+AVAILABLE_SEQUENTIALS = tuple(sorted(SEQUENTIAL_REGISTRY.keys()))
 AVAILABLE_COMPRESSORS: Tuple[str, ...] = tuple(sorted(COMPRESSOR_REGISTRY.keys()))
 AVAILABLE_METRICS: Tuple[str, str, str] = ("ncd", "cdm", "clm")
 #: Formas de emparejar la consulta con el candidato antes de comprimir.
@@ -464,6 +472,13 @@ __all__ = [
     "concatenate_with_space",
     "create_compressor",
     "run_smoke_test",
+    "AVAILABLE_BKTREES",
+    "AVAILABLE_SEQUENTIALS",
+    "BKTREE_REGISTRY",
+    "BKTreeWrapper",
+    "SEQUENTIAL_REGISTRY",
+    "VALID_BKTREE_METRICS",
+    "create_bktree",
 ]
 
 

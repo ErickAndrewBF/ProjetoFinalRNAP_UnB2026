@@ -18,7 +18,7 @@ class BrotliCompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_brotli_string_compressors import (
+            from ..extensions.brute_force.bruteforce_brotli_string_compressors import (
                 brotli_string_compress,
                 brotli_string_decompress,
             )

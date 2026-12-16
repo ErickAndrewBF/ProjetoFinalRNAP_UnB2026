@@ -19,7 +19,7 @@ class ShocoCompressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_shoco_string_compressors import (
+            from ..extensions.brute_force.bruteforce_shoco_string_compressors import (
                 shoco_string_compress,
                 shoco_string_decompress,
             )

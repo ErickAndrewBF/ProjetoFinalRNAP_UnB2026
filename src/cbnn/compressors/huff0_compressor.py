@@ -19,7 +19,7 @@ class Huff0Compressor(BaseCompressor):
         super().__init__(self)
 
         try:
-            from ..extensions.bruteforce_huff0_string_compressors import (
+            from ..extensions.brute_force.bruteforce_huff0_string_compressors import (
                 huff0_string_compress,
                 huff0_string_decompress,
             )
