@@ -6,4 +6,8 @@ __pycache__/
 *.py[cod]
 papers/
 cline_docs/
+.clinerules/
 referencias_codigo/
+build/
+.clineignore
+weights/

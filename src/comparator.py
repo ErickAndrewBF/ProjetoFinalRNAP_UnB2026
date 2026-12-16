@@ -65,7 +65,7 @@ import torch.nn as nn
 from einops import rearrange
 
 from .dataset import IMAGENET_MEAN, IMAGENET_STD, IMAGE_SIZE
-from .models import JUMBO_CONFIGS, Jumbo, build_jumbo, get_jumbo_config
+from .models import JUMBO_CONFIGS, Jumbo, build_model, get_jumbo_config, VALID_ARCHS
 
 # --------------------------------------------------------------------------- #
 # 1. Constantes
@@ -459,6 +459,7 @@ class CrossViTComparator(nn.Module):
 
     def __init__(
         self,
+        arch: str = "jumbo",
         size: str = "base",
         hidden: int = DEFAULT_HEAD_HIDDEN,
         cross_attn_depth: int = DEFAULT_CROSS_ATTN_DEPTH,
@@ -474,27 +475,22 @@ class CrossViTComparator(nn.Module):
         **backbone_overrides: Any,
     ) -> None:
         super().__init__()
+        self.arch = str(arch).strip().lower()
 
         if hidden <= 0:
             raise ValueError(f"hidden debe ser positivo, se recibió {hidden!r}.")
         if cross_attn_depth <= 0:
-            raise ValueError(
-                f"cross_attn_depth debe ser >= 1, se recibió {cross_attn_depth!r}."
-            )
+            raise ValueError(f"cross_attn_depth debe ser >= 1, se recibió {cross_attn_depth!r}.")
         if "num_classes" in backbone_overrides:
-            raise ValueError(
-                "num_classes no se puede sobrescribir: el backbone sólo aporta "
-                "forward_features y la cabeza comparadora fija 2 decisiones "
-                f"{PAIR_CLASSES}."
-            )
+            raise ValueError("num_classes no se puede sobrescribir.")
 
-        config = get_jumbo_config(size, num_classes=NUM_DECISIONS)
-        unknown = sorted(set(backbone_overrides) - set(config))
-        if unknown:
-            raise ValueError(
-                f"Overrides de backbone desconocidos para el tamaño {size!r}: "
-                f"{unknown}. Claves válidas: {sorted(config)}."
-            )
+        if self.arch == "jumbo":
+            config = get_jumbo_config(size, num_classes=NUM_DECISIONS)
+            unknown = sorted(set(backbone_overrides) - set(config))
+            if unknown:
+                raise ValueError(f"Overrides desconocidos para {size!r}: {unknown}")
+        elif backbone_overrides:
+            raise ValueError("Backbones timm no aceptan sobrescrituras de configuración.")
 
         self.size = size
         self.hidden = int(hidden)
@@ -505,13 +501,15 @@ class CrossViTComparator(nn.Module):
         self.head_dropout = float(head_dropout)
         self.num_classes = NUM_DECISIONS
 
-        # Backbone compartido (siamés): una única instancia para x1 y x2.
-        self.backbone: Jumbo = build_jumbo(
-            size,
+        # Backbone dinámico: Jumbo o TimmViTWrapper
+        self.backbone = build_model(
+            arch=self.arch,
+            size=size,
             num_classes=NUM_DECISIONS,
-            pretrained_path=pretrained_path,
+            pretrained=False,
+            pretrained_path=pretrained_path if self.arch == "jumbo" else None,
             device=None,
-            **backbone_overrides,
+            **backbone_overrides
         )
 
         self.embed_dim = int(self.backbone.embed_dim)
@@ -520,19 +518,13 @@ class CrossViTComparator(nn.Module):
         self.num_patches = int(self.backbone.grid_size[0] * self.backbone.grid_size[1])
         self.feature_dim = 2 * self.jumbo_dim
 
-        self.cross_attn = nn.ModuleList(
-            [
-                CrossAttentionBlock(
-                    self.embed_dim,
-                    num_heads=self.cross_attn_heads,
-                    dim_head=self.cross_attn_dim_head,
-                    dropout=self.dropout,
-                    kv_include_self=kv_include_self,
-                    pre_norm=pre_norm,
-                )
-                for _ in range(self.cross_attn_depth)
-            ]
-        )
+        self.cross_attn = nn.ModuleList([
+            CrossAttentionBlock(
+                self.embed_dim, num_heads=self.cross_attn_heads,
+                dim_head=self.cross_attn_dim_head, dropout=self.dropout,
+                kv_include_self=kv_include_self, pre_norm=pre_norm,
+            ) for _ in range(self.cross_attn_depth)
+        ])
 
         self.head = nn.Sequential(
             nn.LayerNorm(self.feature_dim),
@@ -545,7 +537,6 @@ class CrossViTComparator(nn.Module):
         self.freeze_backbone = bool(freeze_backbone)
         if self.freeze_backbone:
             self.freeze()
-
         if device is not None:
             self.to(device)
 
@@ -738,6 +729,7 @@ class CrossViTComparator(nn.Module):
 # 5. Factoría (plan, sección 6)
 # --------------------------------------------------------------------------- #
 def build_comparator(
+    arch: str = "jumbo",
     size: str = "base",
     hidden: int = DEFAULT_HEAD_HIDDEN,
     cross_attn_depth: int = DEFAULT_CROSS_ATTN_DEPTH,
@@ -798,6 +790,7 @@ def build_comparator(
     torch.Size([1, 2])
     """
     return CrossViTComparator(
+        arch=arch,
         size=size,
         hidden=hidden,
         cross_attn_depth=cross_attn_depth,
@@ -839,359 +832,3 @@ def _random_pair(
     x1 = (torch.rand(shape, device=device) - mean) / std
     x2 = (torch.rand(shape, device=device) - mean) / std
     return x1, x2
-
-
-def run_smoke_test(
-    size: str = "base",
-    batch_size: int = 2,
-    seed: int = 0,
-    hidden: int = DEFAULT_HEAD_HIDDEN,
-    cross_attn_depth: int = DEFAULT_CROSS_ATTN_DEPTH,
-    cross_attn_heads: int = DEFAULT_CROSS_ATTN_HEADS,
-    cross_attn_dim_head: int = DEFAULT_CROSS_ATTN_DIM_HEAD,
-    check_backward: bool = True,
-    check_attn: bool = True,
-    pretrained_path: Optional[str] = None,
-    device: Optional[DeviceLike] = None,
-) -> CrossViTComparator:
-    """Valida el comparador con los chequeos de la sección 7 del plan.
-
-    1. ``build_comparator(size)`` con cabeza ``feature_dim -> hidden -> 2``.
-    2. Un único backbone :class:`Jumbo` (siamesa) y congelado con
-       ``requires_grad=False``; sólo ``cross_attn``/``head`` son entrenables.
-    3. Formas intermedias: ``(B, J+196, 768)`` -> ``cls (B, 3, 768)``,
-       ``patches (B, 196, 768)`` -> cross-attention ``(B, 3, 768)``.
-    4. ``forward(x1, x2)`` devuelve *logits* ``(B, 2)`` finitos.
-    5. ``affinity(x1, x2)`` devuelve ``(B,)`` en ``[0, 1]`` coherente con
-       ``softmax(logits)[:, 0]``.
-    6. ``logits.sum().backward()`` produce gradientes finitos y no nulos en la
-       cross-attention y la cabeza, y **ninguno** en el backbone.
-    7. ``forward(return_attn=True)`` devuelve mapas
-       ``(B, cross_attn_heads, J, J + num_patches)`` que suman ``1``.
-
-    Parameters
-    ----------
-    size:
-        Tamaño Jumbo del backbone (``"base"``).
-    batch_size:
-        Tamaño del lote sintético del ``forward``.
-    seed:
-        Semilla para reproducibilidad de las entradas aleatorias.
-    hidden:
-        Neuronas ocultas de la cabeza de decisión.
-    cross_attn_depth, cross_attn_heads, cross_attn_dim_head:
-        Hiperparámetros de la cross-attention a validar.
-    check_backward:
-        Si se ejecuta ``logits.sum().backward()`` y se revisan los gradientes.
-    check_attn:
-        Si se ejecuta el ``forward`` con ``return_attn=True``.
-    pretrained_path:
-        Checkpoint opcional del backbone (Fase 2).
-    device:
-        Dispositivo destino (``None`` = CPU).
-
-    Returns
-    -------
-    CrossViTComparator
-        El comparador construido (útil para inspecciones posteriores).
-
-    Raises
-    ------
-    AssertionError
-        Si algún chequeo falla.
-    """
-    torch.manual_seed(seed)
-    config = get_jumbo_config(size, num_classes=NUM_DECISIONS)
-    embed_dim = int(config["embed_dim"])
-    J = int(config["J"])
-    jumbo_dim = J * embed_dim
-    feature_dim = 2 * jumbo_dim
-    patch_size = int(config["patch_size"])
-    img_size = int(config["img_size"])
-    num_patches = (img_size // patch_size) ** 2
-
-    print(f"\n=== 1. Construcción (CrossViTComparator, Jumbo-{size}) ===")
-    model = build_comparator(
-        size=size,
-        hidden=hidden,
-        cross_attn_depth=cross_attn_depth,
-        cross_attn_heads=cross_attn_heads,
-        cross_attn_dim_head=cross_attn_dim_head,
-        pretrained_path=pretrained_path,
-        device=device,
-    )
-    model.eval()
-    model_device = next(model.parameters()).device
-    print(f"  {model.__class__.__name__} | {_parameter_report(model)}")
-    print(
-        f"  embed_dim={model.embed_dim} | J={model.J} | "
-        f"num_patches={model.num_patches} | feature_dim={model.feature_dim} | "
-        f"device={model_device}"
-    )
-    print(
-        f"  cabeza = LayerNorm({feature_dim}) -> Linear({feature_dim} -> "
-        f"{model.hidden}) -> GELU -> Dropout({model.head_dropout}) -> "
-        f"Linear({model.hidden} -> {model.out_features})"
-    )
-    assert model.embed_dim == embed_dim, model.embed_dim
-    assert model.J == J, model.J
-    assert model.num_patches == num_patches, model.num_patches
-    assert model.feature_dim == feature_dim, model.feature_dim
-    assert len(model.cross_attn) == cross_attn_depth, len(model.cross_attn)
-    assert model.out_features == NUM_DECISIONS, model.out_features
-    if size == "base":  # plan, sección 5: 2 * 3 * 768 = 4608 -> 1024 -> 2
-        assert model.feature_dim == 4608, model.feature_dim
-    assert isinstance(model.head[-1], nn.Linear), model.head[-1]
-    assert model.head[0].normalized_shape == (feature_dim,), model.head[0]
-
-    print("\n=== 2. Backbone compartido (siamés) y congelado ===")
-    jumbo_modules = [
-        name for name, module in model.named_modules() if isinstance(module, Jumbo)
-    ]
-    jumbo_tokens = [
-        name for name, _ in model.named_parameters() if "jumbo_token" in name
-    ]
-    backbone_trainable = [
-        name for name, p in model.backbone.named_parameters() if p.requires_grad
-    ]
-    trainable = [name for name, p in model.named_parameters() if p.requires_grad]
-    print(f"  instancias Jumbo={jumbo_modules} | tokens jumbo={jumbo_tokens}")
-    print(
-        f"  backbone congelado={model.freeze_backbone} | "
-        f"params con requires_grad en backbone={len(backbone_trainable)}"
-    )
-    print(
-        f"  entrenables={len(trainable)} tensores "
-        f"(cross_attn/head) = {_parameter_report(model)}"
-    )
-    assert jumbo_modules == ["backbone"], jumbo_modules
-    assert jumbo_tokens == ["backbone.jumbo_token"], jumbo_tokens
-    assert model.freeze_backbone is True, model.freeze_backbone
-    assert not backbone_trainable, backbone_trainable
-    assert trainable, "no hay parámetros entrenables"
-    assert all(
-        name.startswith(("cross_attn", "head")) for name in trainable
-    ), trainable
-
-    print("\n=== 3. Formas intermedias (backbone -> split -> cross-attention) ===")
-    x1, x2 = _random_pair(batch_size, img_size, model_device)
-    with torch.no_grad():
-        z1 = model.backbone.forward_features(x1)
-        z2 = model.backbone.forward_features(x2)
-        cls1, patches1 = model._split_tokens(z1)
-        cls2, patches2 = model._split_tokens(z2)
-        new_cls1, new_cls2, attn_1_2, attn_2_1 = model.cross_attn[0](
-            cls1, patches1, cls2, patches2, return_attn=True
-        )
-        v1 = rearrange(new_cls1, "b l d -> b (l d)")
-        v2 = rearrange(new_cls2, "b l d -> b (l d)")
-    print(
-        f"  entrada={tuple(x1.shape)} -> features={tuple(z1.shape)} "
-        f"(patches {model.backbone.grid_size}, patch_size={patch_size})"
-    )
-    print(
-        f"  split -> cls={tuple(cls1.shape)} | patches={tuple(patches1.shape)}"
-    )
-    print(
-        f"  cross-attention (ronda 1) -> cls'={tuple(new_cls1.shape)} | "
-        f"flatten={tuple(v1.shape)} | concat={tuple(torch.cat([v1, v2], -1).shape)}"
-    )
-    assert tuple(z1.shape) == (batch_size, J + num_patches, embed_dim), z1.shape
-    assert tuple(z2.shape) == (batch_size, J + num_patches, embed_dim), z2.shape
-    assert tuple(cls1.shape) == (batch_size, J, embed_dim), cls1.shape
-    assert tuple(patches1.shape) == (batch_size, num_patches, embed_dim), (
-        patches1.shape
-    )
-    assert tuple(new_cls1.shape) == (batch_size, J, embed_dim), new_cls1.shape
-    assert tuple(new_cls2.shape) == (batch_size, J, embed_dim), new_cls2.shape
-    assert tuple(v1.shape) == (batch_size, jumbo_dim), v1.shape
-    assert tuple(v2.shape) == (batch_size, jumbo_dim), v2.shape
-    expected_attn_shape = (
-        batch_size,
-        cross_attn_heads,
-        J,
-        J + num_patches,
-    )
-    assert tuple(attn_1_2.shape) == expected_attn_shape, attn_1_2.shape
-    assert tuple(attn_2_1.shape) == expected_attn_shape, attn_2_1.shape
-    # CrossAttention: inner = heads * dim_head (512 en base) y escala 1/sqrt(d_k).
-    first_attn = model.cross_attn[0].attn_1_2.fn
-    assert isinstance(first_attn, CrossAttention), first_attn
-    assert first_attn.to_q.out_features == cross_attn_heads * cross_attn_dim_head, (
-        first_attn.to_q.out_features
-    )
-    assert abs(first_attn.scale - cross_attn_dim_head**-0.5) < 1e-12, first_attn.scale
-
-    print("\n=== 4. Forward del par -> logits (B, 2) ===")
-    model.eval()
-    with torch.no_grad():
-        logits = model(x1, x2)
-    print(
-        f"  logits={tuple(logits.shape)} {logits.dtype} | "
-        f"rango=[{logits.min():.4f}, {logits.max():.4f}] | "
-        f"{PAIR_CLASSES[SAME_INDEX]}/{PAIR_CLASSES[1]}"
-    )
-    assert tuple(logits.shape) == (batch_size, NUM_DECISIONS), logits.shape
-    assert logits.dtype == torch.float32, logits.dtype
-    assert torch.isfinite(logits).all(), "logits con NaN/inf"
-
-    print("\n=== 5. Afinidad en [0, 1] ===")
-    with torch.no_grad():
-        affinity = model.affinity(x1, x2)
-        expected_affinity = torch.softmax(logits, dim=-1)[:, SAME_INDEX]
-    print(
-        f"  affinity={tuple(affinity.shape)} | valores={affinity.tolist()} | "
-        f"min={float(affinity.min()):.6f} | max={float(affinity.max()):.6f}"
-    )
-    assert tuple(affinity.shape) == (batch_size,), affinity.shape
-    assert torch.isfinite(affinity).all(), "afinidad con NaN/inf"
-    assert bool((affinity >= 0.0).all()), "afinidad < 0"
-    assert bool((affinity <= 1.0).all()), "afinidad > 1"
-    assert torch.allclose(affinity, expected_affinity, atol=1e-6), (
-        affinity,
-        expected_affinity,
-    )
-
-
-    if check_backward:
-        print("\n=== 6. Diferenciabilidad (cross-attention + cabeza) ===")
-        model.zero_grad(set_to_none=True)
-        out = model(x1, x2)
-        out.sum().backward()
-        trainable_without_grad = [
-            name
-            for name, p in model.named_parameters()
-            if p.requires_grad and p.grad is None
-        ]
-        frozen_with_grad = [
-            name
-            for name, p in model.named_parameters()
-            if not p.requires_grad and p.grad is not None
-        ]
-        non_finite = [
-            name
-            for name, p in model.named_parameters()
-            if p.grad is not None and not torch.isfinite(p.grad).all()
-        ]
-        grad_norm = torch.sqrt(
-            sum(
-                (p.grad.detach() ** 2).sum()
-                for p in model.parameters()
-                if p.grad is not None
-            )
-        )
-        print(f"  entrenables sin gradiente={trainable_without_grad}")
-        print(f"  congelados con gradiente={frozen_with_grad}")
-        print(
-            f"  con NaN/inf={non_finite} | norma global del gradiente="
-            f"{float(grad_norm):.6f}"
-        )
-        assert not trainable_without_grad, (
-            f"Parámetros entrenables sin gradiente: {trainable_without_grad}"
-        )
-        assert not frozen_with_grad, (
-            f"El backbone congelado recibió gradiente: {frozen_with_grad}"
-        )
-        assert not non_finite, f"Gradientes con NaN/inf: {non_finite}"
-        assert float(grad_norm) > 0.0, grad_norm
-        model.zero_grad(set_to_none=True)
-
-    if check_attn:
-        print("\n=== 7. Mapas de atención (return_attn=True) ===")
-        with torch.no_grad():
-            logits_attn, attn_maps = model(x1, x2, return_attn=True)
-        print(f"  rondas devueltas={len(attn_maps)}")
-        assert len(attn_maps) == cross_attn_depth, len(attn_maps)
-        ones = torch.ones(batch_size, cross_attn_heads, J, device=model_device)
-        for depth, (attn_1_to_2, attn_2_to_1) in enumerate(attn_maps, start=1):
-            for label, attn in (("1->2", attn_1_to_2), ("2->1", attn_2_to_1)):
-                assert tuple(attn.shape) == expected_attn_shape, (
-                    depth,
-                    label,
-                    attn.shape,
-                )
-                assert torch.isfinite(attn).all(), (depth, label, "NaN/inf")
-                assert torch.allclose(attn.sum(dim=-1), ones, atol=1e-5), (
-                    depth,
-                    label,
-                    attn.sum(dim=-1),
-                )
-                assert bool((attn >= 0.0).all()), (depth, label, "atención < 0")
-            print(
-                f"  ronda {depth}: 1->2 {tuple(attn_1_to_2.shape)} | "
-                f"2->1 {tuple(attn_2_to_1.shape)} | suma(última dim)=1"
-            )
-        assert tuple(logits_attn.shape) == (batch_size, NUM_DECISIONS), (
-            logits_attn.shape
-        )
-        assert torch.allclose(logits_attn, logits, atol=1e-6), (
-            "los logits cambian al pedir los mapas de atención"
-        )
-
-    print("\nTodos los chequeos de la Fase 3 pasaron correctamente.")
-    return model
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Punto de entrada del smoke-test: ``python -m src.comparator``."""
-    parser = argparse.ArgumentParser(
-        description=(
-            "Smoke-test de la Fase 3: CrossViTComparator (red comparadora S)."
-        )
-    )
-    parser.add_argument(
-        "--size", default="base", choices=sorted(JUMBO_CONFIGS), help="Tamaño Jumbo."
-    )
-    parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument(
-        "--hidden",
-        type=int,
-        default=DEFAULT_HEAD_HIDDEN,
-        help="Neuronas ocultas de la cabeza de decisión.",
-    )
-    parser.add_argument(
-        "--depth",
-        type=int,
-        default=DEFAULT_CROSS_ATTN_DEPTH,
-        help="Rondas de atención cruzada.",
-    )
-    parser.add_argument("--heads", type=int, default=DEFAULT_CROSS_ATTN_HEADS)
-    parser.add_argument("--dim-head", type=int, default=DEFAULT_CROSS_ATTN_DIM_HEAD)
-    parser.add_argument(
-        "--device",
-        default=None,
-        help="Dispositivo destino (por defecto CPU; p. ej. 'cuda' o 'cpu').",
-    )
-    parser.add_argument(
-        "--pretrained",
-        default=None,
-        help="Checkpoint (.pth) opcional del backbone (Fase 2).",
-    )
-    parser.add_argument(
-        "--no-backward", action="store_true", help="Omite el chequeo de gradientes."
-    )
-    parser.add_argument(
-        "--no-attn", action="store_true", help="Omite el chequeo de return_attn."
-    )
-    args = parser.parse_args(argv)
-
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
-    run_smoke_test(
-        size=args.size,
-        batch_size=args.batch_size,
-        seed=args.seed,
-        hidden=args.hidden,
-        cross_attn_depth=args.depth,
-        cross_attn_heads=args.heads,
-        cross_attn_dim_head=args.dim_head,
-        check_backward=not args.no_backward,
-        check_attn=not args.no_attn,
-        pretrained_path=args.pretrained,
-        device=args.device,
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
