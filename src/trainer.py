@@ -175,6 +175,9 @@ class TrainConfig:
     monitor: str = "val_loss"
     monitor_mode: str = "min"
     save_freq: int = 0
+    save_last: bool = False
+    early_stopping_patience: int = 0
+    early_stopping_min_delta: float = 0.0
     seed: int = 0
     device: Optional[str] = None
     tensorboard: bool = False
@@ -186,6 +189,9 @@ class TrainConfig:
         self.num_workers = int(self.num_workers)
         self.warmup_epochs = int(self.warmup_epochs)
         self.save_freq = int(self.save_freq)
+        self.save_last = bool(self.save_last)
+        self.early_stopping_patience = max(0, int(self.early_stopping_patience))
+        self.early_stopping_min_delta = max(0.0, float(self.early_stopping_min_delta))
         self.seed = int(self.seed)
         self.lr = float(self.lr)
         self.weight_decay = float(self.weight_decay)
@@ -422,9 +428,22 @@ class Trainer:
             self.config.monitor = fallback
             self.config.monitor_mode = infer_monitor_mode(fallback)
 
-        history: List[Dict[str, float]] = []
+        history: List[Dict[str, Any]] = []
         last_epoch = self.start_epoch + self.config.epochs - 1
         monitor = monitor_key(self.config.monitor)
+
+        no_improve_epochs = 0
+        max_no_improve_epochs = 0
+        stopped_early = False
+        stopped_epoch: Optional[int] = None
+        can_early_stop = (
+            self.config.early_stopping_patience > 0 and val_loader is not None
+        )
+        if self.config.early_stopping_patience > 0 and val_loader is None:
+            LOGGER.warning(
+                "early_stopping_patience=%d ignorado porque no hay split 'val'.",
+                self.config.early_stopping_patience,
+            )
 
         for epoch in range(self.start_epoch, last_epoch + 1):
             started = time.perf_counter()
@@ -435,7 +454,7 @@ class Trainer:
                 self.scheduler.step()
             elapsed = time.perf_counter() - started
 
-            record: Dict[str, float] = {
+            record: Dict[str, Any] = {
                 "epoch": epoch,
                 "lr": lr,
                 "train_loss": float(train_metrics["loss"]),
@@ -451,15 +470,39 @@ class Trainer:
             is_best = self._is_better(metric)
             if is_best:
                 self.best_metric = metric
+                no_improve_epochs = 0
+            elif math.isfinite(metric):
+                no_improve_epochs += 1
+                if no_improve_epochs > max_no_improve_epochs:
+                    max_no_improve_epochs = no_improve_epochs
+
             record["is_best"] = is_best
+            record["no_improve_epochs"] = no_improve_epochs
             history.append(record)
 
             self._log_epoch(record, epoch, last_epoch, is_best)
             if checkpoints_dir is not None:
                 if is_best:
                     self._save_checkpoint(checkpoints_dir / "best.pt", epoch, metric, history)
-                self._save_checkpoint(checkpoints_dir / "last.pt", epoch, metric, history)
+                if self.config.save_last:
+                    self._save_checkpoint(checkpoints_dir / "last.pt", epoch, metric, history)
 
+            if can_early_stop and no_improve_epochs >= self.config.early_stopping_patience:
+                stopped_early = True
+                stopped_epoch = epoch
+                LOGGER.info(
+                    "Early stopping activado en época %d (sin mejora en %s durante %d épocas).",
+                    epoch, self.config.monitor, no_improve_epochs,
+                )
+                break
+
+        self.training_summary = {
+            "max_no_improve_epochs": max_no_improve_epochs,
+            "final_no_improve_epochs": no_improve_epochs,
+            "stopped_early": stopped_early,
+            "stopped_epoch": stopped_epoch,
+            "epochs_ran": len(history),
+        }
         best = float(self.best_metric) if self.best_metric is not None else float("nan")
         return history, best
 
@@ -468,7 +511,10 @@ class Trainer:
             return False
         if self.best_metric is None:
             return True
-        return metric > self.best_metric if self.config.monitor_mode == "max" else metric < self.best_metric
+        delta = float(self.config.early_stopping_min_delta)
+        if self.config.monitor_mode == "max":
+            return metric > (self.best_metric + delta)
+        return metric < (self.best_metric - delta)
 
     def _log_epoch(
         self, record: Dict[str, float], epoch: int, last_epoch: int, is_best: bool

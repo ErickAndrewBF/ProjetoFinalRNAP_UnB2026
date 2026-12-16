@@ -58,7 +58,11 @@ DEFAULT_CALIBRATE_SAMPLES: int = 30
 
 
 def _parse_int_list(text: Union[str, Sequence[int]]) -> List[int]:
-    tokens = [str(i) for i in text] if isinstance(text, (list, tuple)) else str(text).replace(";", ",").split(",")
+    tokens = (
+        [str(i) for i in text]
+        if isinstance(text, (list, tuple))
+        else str(text).replace(";", ",").split(",")
+    )
     values: List[int] = []
     for token in tokens:
         token = token.strip()
@@ -144,8 +148,9 @@ def _accuracy_by_class(
     return {f"acc_{name}": metrics.get(f"acc_{name}") for name in class_names}
 
 
-def build_inference_datasets(
+def build_split_inference_datasets(
     data_root: Union[str, Path],
+    eval_split: str = "test",
     batch_size: int = 32,
     num_workers: int = 4,
     pin_memory: bool = True,
@@ -153,16 +158,20 @@ def build_inference_datasets(
     root = Path(data_root).expanduser()
     if not root.is_absolute():
         root = REPO_ROOT / root
-    train_root, test_root = root / "train", root / "test"
-    for split_root in (train_root, test_root):
+    split_name = str(eval_split).strip().lower()
+    if split_name not in ("val", "test"):
+        raise ValueError(f"eval_split inválido: {eval_split!r}. Use 'val' o 'test'.")
+
+    train_root, eval_root = root / "train", root / split_name
+    for split_root in (train_root, eval_root):
         if not split_root.is_dir():
             raise FileNotFoundError(f"No existe el split '{split_root}'.")
 
     transform = build_transforms(train=False)
     train_ds = TephritidaeDataset(str(train_root), transform=transform)
-    test_ds = TephritidaeDataset(str(test_root), transform=transform)
-    if tuple(train_ds.classes) != tuple(test_ds.classes):
-        raise ValueError("Las clases de train y test no coinciden.")
+    eval_ds = TephritidaeDataset(str(eval_root), transform=transform)
+    if tuple(train_ds.classes) != tuple(eval_ds.classes):
+        raise ValueError(f"Las clases de train y {split_name} no coinciden.")
 
     common = dict(
         batch_size=int(batch_size),
@@ -170,8 +179,8 @@ def build_inference_datasets(
         num_workers=int(num_workers),
         pin_memory=bool(pin_memory),
     )
-    LOGGER.info("Datos: %s | %s", train_ds.describe(), test_ds.describe())
-    return train_ds, test_ds, DataLoader(train_ds, **common), DataLoader(test_ds, **common)
+    LOGGER.info("Datos (%s): %s | %s", split_name, train_ds.describe(), eval_ds.describe())
+    return train_ds, eval_ds, DataLoader(train_ds, **common), DataLoader(eval_ds, **common)
 
 
 def embedding_dim(model: torch.nn.Module) -> int:
@@ -218,11 +227,18 @@ def classifier_logits(
 ) -> torch.Tensor:
     model.eval()
     device = torch.device(next(model.parameters()).device if device is None else device)
-    return torch.cat([model(imgs.to(device, non_blocking=True)).float().cpu() for imgs, _ in loader], dim=0)
+    return torch.cat(
+        [model(imgs.to(device, non_blocking=True)).float().cpu() for imgs, _ in loader],
+        dim=0,
+    )
 
 
 def save_embeddings_cache(
-    path: Union[str, Path], E_train: torch.Tensor, y_train: torch.Tensor, E_test: torch.Tensor, y_test: torch.Tensor
+    path: Union[str, Path],
+    E_train: torch.Tensor,
+    y_train: torch.Tensor,
+    E_eval: torch.Tensor,
+    y_eval: torch.Tensor,
 ) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -230,10 +246,15 @@ def save_embeddings_cache(
         target,
         E_train=E_train.detach().cpu().numpy(),
         y_train=y_train.detach().cpu().numpy(),
-        E_test=E_test.detach().cpu().numpy(),
-        y_test=y_test.detach().cpu().numpy(),
+        E_test=E_eval.detach().cpu().numpy(),
+        y_test=y_eval.detach().cpu().numpy(),
     )
-    LOGGER.info("Embeddings guardados: %s | E_train=%s | E_test=%s", target, tuple(E_train.shape), tuple(E_test.shape))
+    LOGGER.info(
+        "Embeddings guardados: %s | E_train=%s | E_eval=%s",
+        target,
+        tuple(E_train.shape),
+        tuple(E_eval.shape),
+    )
     return target
 
 
@@ -246,27 +267,37 @@ def load_embeddings_cache(
     data = np.load(source)
     E_train = torch.from_numpy(np.ascontiguousarray(data["E_train"], dtype=np.float32))
     y_train = torch.from_numpy(np.ascontiguousarray(data["y_train"])).long().reshape(-1)
-    E_test = torch.from_numpy(np.ascontiguousarray(data["E_test"], dtype=np.float32))
-    y_test = torch.from_numpy(np.ascontiguousarray(data["y_test"])).long().reshape(-1)
-    return E_train, y_train, E_test, y_test
+    E_eval = torch.from_numpy(np.ascontiguousarray(data["E_test"], dtype=np.float32))
+    y_eval = torch.from_numpy(np.ascontiguousarray(data["y_test"])).long().reshape(-1)
+    return E_train, y_train, E_eval, y_eval
 
 
 def pairwise_scores(E_test: torch.Tensor, E_train: torch.Tensor, metric: str = "cosine") -> torch.Tensor:
     E_test, E_train = E_test.float(), E_train.float()
     if metric == "cosine":
         return E_test @ E_train.t()
-    d2 = E_test.pow(2).sum(dim=1, keepdim=True) - 2.0 * (E_test @ E_train.t()) + E_train.pow(2).sum(dim=1).unsqueeze(0)
+    d2 = (
+        E_test.pow(2).sum(dim=1, keepdim=True)
+        - 2.0 * (E_test @ E_train.t())
+        + E_train.pow(2).sum(dim=1).unsqueeze(0)
+    )
     return -d2.clamp_min(0.0)
 
 
 def blockwise_scores(
-    E_test: torch.Tensor, E_train: torch.Tensor, metric: str = "cosine", block_size: int = DEFAULT_SCORE_BLOCK_SIZE
+    E_test: torch.Tensor,
+    E_train: torch.Tensor,
+    metric: str = "cosine",
+    block_size: int = DEFAULT_SCORE_BLOCK_SIZE,
 ) -> torch.Tensor:
     block_size, n_test = int(block_size), int(E_test.size(0))
     if block_size <= 0 or n_test <= block_size:
         return pairwise_scores(E_test, E_train, metric=metric)
     return torch.cat(
-        [pairwise_scores(E_test[s : s + block_size], E_train, metric=metric) for s in range(0, n_test, block_size)],
+        [
+            pairwise_scores(E_test[s : s + block_size], E_train, metric=metric)
+            for s in range(0, n_test, block_size)
+        ],
         dim=0,
     )
 
@@ -339,7 +370,11 @@ class ClassKnnIndex:
         if self.metric == "cosine":
             scores = F.normalize(queries, p=2, dim=1) @ mat.t()
         else:
-            d2 = queries.pow(2).sum(dim=1, keepdim=True) - 2.0 * (queries @ mat.t()) + mat.pow(2).sum(dim=1).unsqueeze(0)
+            d2 = (
+                queries.pow(2).sum(dim=1, keepdim=True)
+                - 2.0 * (queries @ mat.t())
+                + mat.pow(2).sum(dim=1).unsqueeze(0)
+            )
             scores = -d2.clamp_min(0.0)
         n_eff = max(1, min(int(n), int(scores.size(1))))
         vals, pos = torch.topk(scores, n_eff, dim=1, largest=True, sorted=True)
@@ -352,6 +387,7 @@ class FaissClassKnnIndex(ClassKnnIndex):
     def __init__(self, E_train: torch.Tensor, y_train: torch.Tensor, metric: str = "cosine") -> None:
         super().__init__(E_train, y_train, metric=metric)
         import faiss
+
         idx_cls = faiss.IndexFlatIP if self.metric == "cosine" else faiss.IndexFlatL2
         self._indexes: Dict[int, Any] = {}
         for c, mat in self._matrices.items():
@@ -378,7 +414,10 @@ class FaissClassKnnIndex(ClassKnnIndex):
 
 
 def build_class_index(
-    backend: str = "auto", E_train: Optional[torch.Tensor] = None, y_train: Optional[torch.Tensor] = None, metric: str = "cosine"
+    backend: str = "auto",
+    E_train: Optional[torch.Tensor] = None,
+    y_train: Optional[torch.Tensor] = None,
+    metric: str = "cosine",
 ) -> ClassKnnIndex:
     key = str(backend).strip().lower()
     if key == "exact":
@@ -402,7 +441,7 @@ def pairwise_affinity(
 @torch.no_grad()
 def pcnn_affinities_comparator(
     comparator: torch.nn.Module,
-    test_dataset: TephritidaeDataset,
+    eval_dataset: TephritidaeDataset,
     train_dataset: TephritidaeDataset,
     neighbors: torch.Tensor,
     device: torch.device,
@@ -411,13 +450,13 @@ def pcnn_affinities_comparator(
 ) -> torch.Tensor:
     comparator.eval()
     neighbors = torch.as_tensor(neighbors).detach().long().cpu()
-    n_test, k_classes, n_neighbors = int(neighbors.size(0)), int(neighbors.size(1)), int(neighbors.size(2))
+    n_eval, k_classes, n_neighbors = int(neighbors.size(0)), int(neighbors.size(1)), int(neighbors.size(2))
     pair_batch_size = max(1, int(pair_batch_size))
-    affinities = torch.zeros(n_test, k_classes, n_neighbors, dtype=torch.float32)
-    flat = neighbors.reshape(n_test, -1)
+    affinities = torch.zeros(n_eval, k_classes, n_neighbors, dtype=torch.float32)
+    flat = neighbors.reshape(n_eval, -1)
 
-    for i in range(n_test):
-        query, _ = test_dataset[i]
+    for i in range(n_eval):
+        query, _ = eval_dataset[i]
         query = query.unsqueeze(0).to(device)
         row_ids = [int(j) for j in flat[i].tolist()]
         row_scores = []
@@ -430,37 +469,16 @@ def pcnn_affinities_comparator(
     return affinities
 
 
-# def compression_affinities(
-#     scorer: CompressionScorer, E_test: torch.Tensor, E_train: torch.Tensor, neighbors: torch.Tensor
-# ) -> torch.Tensor:
-#     neighbors = torch.as_tensor(neighbors).detach().long().cpu()
-#     shape = tuple(int(v) for v in neighbors.shape)
-#     flat = neighbors.reshape(shape[0], -1)
-#     train_strings = scorer.encode(E_train)
-#     train_lengths = scorer.precompute_train_lengths(train_strings)
-#     query_strings = scorer.encode(E_test)
-
-#     matrix = torch.zeros(flat.shape, dtype=torch.float32)
-#     for i in range(flat.size(0)):
-#         row_ids = [int(j) for j in flat[i].tolist()]
-#         cands = [train_strings[j] for j in row_ids]
-#         affs = scorer.compute_affinities(
-#             query_strings[i], cands, candidate_lengths=train_lengths[np.asarray(row_ids, dtype=np.intp)]
-#         )
-#         matrix[i] = torch.from_numpy(np.asarray(affs, dtype=np.float32))
-#     return matrix.reshape(shape)
-
 def compression_affinities(
-    scorer: CompressionScorer, E_test: torch.Tensor, E_train: torch.Tensor, neighbors: torch.Tensor
+    scorer: CompressionScorer, E_eval: torch.Tensor, E_train: torch.Tensor, neighbors: torch.Tensor
 ) -> torch.Tensor:
     neighbors = torch.as_tensor(neighbors).detach().long().cpu()
     shape = tuple(int(v) for v in neighbors.shape)
     flat = neighbors.reshape(shape[0], -1)
 
     train_strings = scorer.encode(E_train)
-    query_strings = scorer.encode(E_test)
+    query_strings = scorer.encode(E_eval)
 
-    # Solo pre-calculamos C(y) para los índices únicos de train que FAISS realmente seleccionó
     unique_train_ids = torch.unique(flat).tolist()
     for uid in unique_train_ids:
         scorer._safe_length(train_strings[int(uid)])
@@ -473,6 +491,7 @@ def compression_affinities(
         matrix[i] = torch.from_numpy(np.asarray(affs, dtype=np.float32))
     return matrix.reshape(shape)
 
+
 def pcnn_candidate_classes(probabilities: torch.Tensor, k: int = DEFAULT_PCNN_K) -> Tuple[torch.Tensor, torch.Tensor]:
     probabilities = torch.as_tensor(probabilities).detach().float().cpu()
     k = max(1, min(int(k), int(probabilities.size(1))))
@@ -481,19 +500,19 @@ def pcnn_candidate_classes(probabilities: torch.Tensor, k: int = DEFAULT_PCNN_K)
 
 
 def pcnn_neighbors(
-    index: ClassKnnIndex, E_test: torch.Tensor, class_ids: torch.Tensor, n: int = DEFAULT_PCNN_N
+    index: ClassKnnIndex, E_eval: torch.Tensor, class_ids: torch.Tensor, n: int = DEFAULT_PCNN_N
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    E_test = torch.as_tensor(E_test).detach().float().cpu()
+    E_eval = torch.as_tensor(E_eval).detach().float().cpu()
     class_ids = torch.as_tensor(class_ids).detach().long().cpu()
-    n_test, k_classes = int(class_ids.size(0)), int(class_ids.size(1))
+    n_eval, k_classes = int(class_ids.size(0)), int(class_ids.size(1))
     n_eff = max(1, min(int(n), int(index.min_class_size)))
-    neighbors = torch.zeros(n_test, k_classes, n_eff, dtype=torch.int64)
-    scores = torch.zeros(n_test, k_classes, n_eff, dtype=torch.float32)
+    neighbors = torch.zeros(n_eval, k_classes, n_eff, dtype=torch.int64)
+    scores = torch.zeros(n_eval, k_classes, n_eff, dtype=torch.float32)
     for slot in range(k_classes):
         col = class_ids[:, slot]
         for c in torch.unique(col).tolist():
             rows = torch.nonzero(col == int(c), as_tuple=False).reshape(-1)
-            ids, vals = index.search(E_test[rows], int(c), n_eff)
+            ids, vals = index.search(E_eval[rows], int(c), n_eff)
             neighbors[rows, slot, : ids.size(1)] = ids
             scores[rows, slot, : vals.size(1)] = vals
     return neighbors, scores
@@ -523,7 +542,11 @@ def rerank_pcnn(
 
 
 def calibrate_compression_tau(
-    args: argparse.Namespace, scorer: CompressionScorer, E_train: torch.Tensor, y_train: torch.Tensor, knn_metric: str = "cosine"
+    args: argparse.Namespace,
+    scorer: CompressionScorer,
+    E_train: torch.Tensor,
+    y_train: torch.Tensor,
+    knn_metric: str = "cosine",
 ) -> Optional[Dict[str, Any]]:
     mode = str(getattr(args, "calibrate_tau", "none") or "none").strip().lower()
     if mode == "none":
@@ -610,6 +633,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     data = parser.add_argument_group("datos")
     data.add_argument("--data-root", default="data/processed")
+    data.add_argument(
+        "--eval-split",
+        default="test",
+        choices=("val", "test"),
+        help="Split a evaluar ('val' para calibrar/seleccionar sin tocar test; 'test' para evaluación final).",
+    )
+    data.add_argument(
+        "--selection-source",
+        default="none",
+        choices=("none", "val"),
+        help="Marca en los metadatos si la configuración/tau se seleccionó previamente en 'val'.",
+    )
     data.add_argument("--batch-size", type=int, default=32)
     data.add_argument("--num-workers", type=int, default=4)
     data.add_argument("--pin-memory", action=argparse.BooleanOptionalAction, default=True)
@@ -677,8 +712,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         torch.set_num_threads(int(args.cpu_threads))
     device = resolve_device(args.device)
 
-    train_ds, test_ds, train_loader, test_loader = build_inference_datasets(
-        args.data_root, batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=args.pin_memory
+    train_ds, eval_ds, train_loader, eval_loader = build_split_inference_datasets(
+        args.data_root,
+        eval_split=args.eval_split,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=args.pin_memory,
     )
     num_classes = int(args.num_classes) if args.num_classes is not None else int(train_ds.n_classes)
     all_class_names = tuple(train_ds.classes)
@@ -693,26 +732,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dim = embedding_dim(model)
 
     if args.load_embeddings:
-        E_train, y_train, E_test, y_test = load_embeddings_cache(args.load_embeddings)
-        logits_test = classifier_logits(model, test_loader, device=device)
+        E_train, y_train, E_eval, y_eval = load_embeddings_cache(args.load_embeddings)
+        logits_eval = classifier_logits(model, eval_loader, device=device)
     else:
         E_train, y_train = extract_embeddings(model, train_loader, device=device)
-        E_test, y_test, logits_test = extract_embeddings(model, test_loader, device=device, collect_logits=True)
+        E_eval, y_eval, logits_eval = extract_embeddings(model, eval_loader, device=device, collect_logits=True)
 
     if args.save_embeddings:
-        save_embeddings_cache(output_dir / "embeddings.npz", E_train, y_train, E_test, y_test)
+        save_embeddings_cache(output_dir / "embeddings.npz", E_train, y_train, E_eval, y_eval)
 
-    probabilities = torch.softmax(logits_test.float(), dim=1)
+    probabilities = torch.softmax(logits_eval.float(), dim=1)
     conf_classifier, pred_classifier = probabilities.max(dim=1)
-    classifier_report = classification_metrics(pred_classifier, y_test, class_names=report_class_names)
+    classifier_report = classification_metrics(pred_classifier, y_eval, class_names=report_class_names)
 
     t0_knn = time.perf_counter()
-    scores = blockwise_scores(E_test, E_train, metric=knn_metric, block_size=int(args.score_block_size))
+    scores = blockwise_scores(E_eval, E_train, metric=knn_metric, block_size=int(args.score_block_size))
     neighbors = rank_neighbors(scores, int(args.n_candidates))
     knn_time_sec = time.perf_counter() - t0_knn
     k_values = sorted({int(k) for k in args.k_values})
     knn_overall, knn_per_class = compute_knn_accuracy(
-        neighbors, y_train, y_test, k_values, num_classes=num_classes, class_names=report_class_names
+        neighbors, y_train, y_eval, k_values, num_classes=num_classes, class_names=report_class_names
     )
 
     scorer: Optional[CompressionScorer] = None
@@ -742,18 +781,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             started = time.perf_counter()
             class_ids, class_probs = pcnn_candidate_classes(probabilities, int(args.pcnn_k))
             index = build_class_index(args.knn_backend, E_train, y_train, metric=knn_metric)
-            grid, _ = pcnn_neighbors(index, E_test, class_ids, int(args.pcnn_n))
+            grid, _ = pcnn_neighbors(index, E_eval, class_ids, int(args.pcnn_n))
             if scorer is not None:
-                affinities = compression_affinities(scorer, E_test, E_train, grid)
+                affinities = compression_affinities(scorer, E_eval, E_train, grid)
             else:
                 affinities = pcnn_affinities_comparator(
-                    comparator, test_ds, train_ds, grid, device=device, pair_batch_size=int(args.pair_batch_size), symmetric=bool(args.symmetric)
+                    comparator,
+                    eval_ds,
+                    train_ds,
+                    grid,
+                    device=device,
+                    pair_batch_size=int(args.pair_batch_size),
+                    symmetric=bool(args.symmetric),
                 )
             pred_rerank, conf_rerank, _ = rerank_pcnn(
                 class_ids, class_probs, affinities, num_classes=num_classes, n_neighbors=int(args.pcnn_n)
             )
-            rerank_report = classification_metrics(pred_rerank, y_test, class_names=report_class_names)
-            covered = (class_ids == y_test.reshape(-1, 1)).any(dim=1)
+            rerank_report = classification_metrics(pred_rerank, y_eval, class_names=report_class_names)
+            covered = (class_ids == y_eval.reshape(-1, 1)).any(dim=1)
             pcnn_section = {
                 "protocol": "pcnn",
                 "similarity_engine": engine,
@@ -788,8 +833,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "acc_cc": _round_optional(rerank_report.get("acc_cc")),
             "correct": rerank_report.get("correct"),
             "total": rerank_report.get("total"),
-            "delta_vs_classifier": None if acc1 is None or classifier_report.get("acc1") is None else round(float(acc1) - float(classifier_report["acc1"]), 4),
-            "delta_vs_knn": None if acc1 is None or best_knn_acc is None else round(float(acc1) - float(best_knn_acc), 4),
+            "delta_vs_classifier": (
+                None
+                if acc1 is None or classifier_report.get("acc1") is None
+                else round(float(acc1) - float(classifier_report["acc1"]), 4)
+            ),
+            "delta_vs_knn": (
+                None
+                if acc1 is None or best_knn_acc is None
+                else round(float(acc1) - float(best_knn_acc), 4)
+            ),
             "best_knn": best_knn_key,
         }
 
@@ -806,6 +859,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "rerank": rerank_section,
         "pcnn": pcnn_section or {},
         "settings": {
+            "eval_split": args.eval_split,
+            "selection_source": args.selection_source,
             "metric": knn_metric,
             "n_candidates": int(args.n_candidates),
             "rerank": rerank_mode,
@@ -817,14 +872,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     config_payload = {
         "version": __version__,
-        "phase": 14,
+        "phase": 15,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "output_dir": str(output_dir),
         "device": str(device),
         "smoke": bool(args.smoke),
+        "eval_split": args.eval_split,
+        "selection_source": args.selection_source,
         "embedding_dim": int(dim),
         "n_train": int(E_train.size(0)),
-        "n_test": int(E_test.size(0)),
+        "n_eval": int(E_eval.size(0)),
         "num_classes": num_classes,
         "class_names": list(all_class_names),
         "similarity_engine": engine,
@@ -832,6 +889,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "knn_metric": knn_metric,
         "info_metric": info_metric,
         "compressor": args.compressor if engine == "compression" else None,
+        "categorizer": args.categorizer if engine == "compression" else None,
+        "n_bins": int(args.n_bins) if engine == "compression" else None,
+        "aggregation": scorer.aggregation if scorer else None,
         "affinity_mapping": args.affinity_mapping if engine == "compression" else None,
         "affinity_tau": float(scorer.tau) if scorer else None,
         "tau_calibration": tau_calibration,
@@ -844,15 +904,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         comp_payload = {
             "compressor": scorer.compressor_name,
             "metric": scorer.metric,
+            "categorizer": args.categorizer,
+            "n_bins": int(args.n_bins),
+            "aggregation": scorer.aggregation,
             "affinity_mapping": scorer.affinity_mapping,
             "tau": float(scorer.tau),
             "tau_calibration": tau_calibration or {"applied": False, "source": "none"},
             "cache": scorer.cache_stats(),
         }
-        (output_dir / "compression.json").write_text(json.dumps(comp_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        (output_dir / "compression.json").write_text(
+            json.dumps(comp_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
 
     LOGGER.info(
-        "Resumen: C=%s | Mejor k-NN=%s | Re-rank (%s)=%s",
+        "Resumen (%s): C=%s | Mejor k-NN=%s | Re-rank (%s)=%s",
+        args.eval_split,
         _fmt_pct(classifier_report.get("acc1")),
         _fmt_pct(best_knn_acc),
         rerank_mode,

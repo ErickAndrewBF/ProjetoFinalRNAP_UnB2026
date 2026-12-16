@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>C × NCD — Classificação Visual Fina de Pragas Agrícolas | RNAP PPGI/UnB 2026/2</title>
+  <meta name="description"
+    content="Apresentação interativa: Vision Transformers eficientes (Jumbo), balanceamento condicional (FG-CCDB/MST) e re-ranking livre de parâmetros por compressão (C × NCD)." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+
+<body>
+  <!-- ===================== BARRA SUPERIOR ===================== -->
+  <header class="topbar">
+    <div class="brand">PPGI/UnB · RNAP 2026/2 · <strong>C × NCD</strong></div>
+    <nav class="topnav" aria-label="Navegação principal">
+      <button class="nav-dot" data-goto="0" title="Capa">Capa</button>
+      <button class="nav-dot" data-goto="1" title="Problema e Acervo">1</button>
+      <button class="nav-dot" data-goto="2" title="Referências">2</button>
+      <button class="nav-dot" data-goto="3" title="Proposta e Resultados">3</button>
+      <button class="nav-dot" data-goto="4" title="Conclusões">4</button>
+      <button class="nav-appendix" data-goto="5" title="Parte 5 / Apêndice Estendido (fora dos 5 minutos)">Parte 5 /
+        Apêndice Estendido</button>
+    </nav>
+    <div class="timer" id="timer" title="Iniciar/pausar cronômetro (alvo: 5 min). Tecla T reinicia.">05:00</div>
+  </header>
+
+  <main id="deck" aria-live="polite">
+    <div id="stage" class="stage">
+
+      <!-- ===================== SLIDE 0 — CAPA ===================== -->
+      <section class="slide slide-cover" data-steps="0" id="s0">
+        <div class="cover-grid">
+          <div class="cover-text">
+            <p class="kicker">Projeto Final · Redes Neurais e Aprendizado Profundo</p>
+            <h1>Classificação Visual Fina de Pragas Agrícolas por meio de <span class="hl">Vision Transformers
+                Eficientes</span>, <span class="hl">Balanceamento Condicional</span> e <span class="hl">Re-ranking Livre
+                de Parâmetros por Compressão</span></h1>
+            <div class="cover-meta">
+              <p class="author">Erick Andrew Bustamante Flores</p>
+              <p>Redes Neurais e Aprendizado Profundo — PPGI/UnB 2026/2</p>
+            </div>
+            <div class="cover-chips">
+              <span class="chip">ViT + Jumbo Token</span>
+              <span class="chip">FG-CCDB / MST</span>
+              <span class="chip">PCNN + FAISS</span>
+              <span class="chip chip-accent">C × NCD · 0 parâmetros treináveis extras</span>
+            </div>
+          </div>
+          <aside class="cover-qr">
+            <img src="assets/qr_repo.svg" alt="QR Code para o repositório GitHub do projeto" />
+            <a href="https://github.com/ErickAndrewBF/ProjetoFinalRNAP_UnB2026" target="_blank"
+              rel="noopener">github.com/ErickAndrewBF/ProjetoFinalRNAP_UnB2026</a>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ===================== SLIDE 1 — PROBLEMA E ACERVO ===================== -->
+      <section class="slide" data-steps="2" id="s1">
+        <h2 class="slide-title"><span class="num">1</span> Problema e Acervo</h2>
+        <p class="lead">Distinguir duas moscas-das-frutas de importância quarentenária — <em>Anastrepha fraterculus</em>
+          e <em>Ceratitis capitata</em> — a partir de micrografias obtidas em estereomicroscópio: um problema de
+          <strong>classificação visual fina</strong> com classes desbalanceadas e atalhos ópticos.</p>
+        <div class="s1-grid">
+          <figure class="photo-card">
+            <div class="photo-frame" id="photoFrame">
+              <img id="photoImg" src="assets/foto_microscopio_web.jpg" alt="Captura no estereomicroscópio Leica EZ4" />
+              <div class="photo-placeholder" id="photoPlaceholder">
+                <span>📷</span>
+                <p>Foto da captura no estereomicroscópio Leica EZ4</p>
+                <small>docs/assets/foto_microscopio.jpg</small>
+              </div>
+            </div>
+            <figcaption>Captura no estereomicroscópio <strong>Leica EZ4</strong></figcaption>
+          </figure>
+
+          <div class="s1-center">
+            <div class="stat-big"><span class="val">975</span><span class="lbl">micrografias</span></div>
+            <div class="stat-split">
+              <div class="stat af"><span class="val">689</span><span class="lbl"><em>A. fraterculus</em></span></div>
+              <div class="stat cc"><span class="val">286</span><span class="lbl"><em>C. capitata</em></span></div>
+            </div>
+            <div class="ratio-bar" title="Proporção das classes no acervo">
+              <div class="ratio-af" style="width:70.67%">70,7%</div>
+              <div class="ratio-cc" style="width:29.33%">29,3%</div>
+            </div>
+            <ul class="frag bullets" data-step="1">
+              <li><strong>Atalhos ópticos de captura:</strong> vinheta circular da ocular, fundo preto, reflexos
+                especulares da iluminação e textura do suporte.</li>
+              <li>O modelo pode aprender o <em>enquadramento</em> em vez da <em>morfologia</em> (asas, tórax,
+                ovipositor).</li>
+            </ul>
+          </div>
+
+          <figure class="seg-card">
+            <img src="assets/fig_segmentation_pair.png" alt="Par de imagens: (a) sem segmentação e (b) segmentada" />
+            <figcaption>(a) Sem segmentação · (b) Segmentada — recorte centrado no inseto</figcaption>
+          </figure>
+        </div>
+        <div class="frag callout" data-step="2">
+          <strong>Papel da segmentação estruturada:</strong> o recorte centrado isola o espécime da vinheta circular, do
+          fundo escuro e dos reflexos especulares da iluminação, direcionando o modelo para a <strong>morfologia
+            diagnóstica</strong> (padrão alar, tórax e ovipositor).
+        </div>
+      </section>
+
+      <!-- ===================== SLIDE 2 — REFERÊNCIAS ===================== -->
+      <section class="slide" data-steps="3" id="s2">
+        <h2 class="slide-title"><span class="num">2</span> Referências em 3 Passos</h2>
+        <div class="refs-grid">
+          <article class="ref-card frag" data-step="1">
+            <header><span class="ref-num">1</span>
+              <div>
+                <h3>Jumbo Token</h3>
+                <p class="venue">ICLR 2026</p>
+              </div>
+            </header>
+            <svg viewBox="0 0 320 156" class="ref-svg" aria-label="Esquema do token Jumbo">
+              <rect x="10" y="10" width="300" height="22" rx="4" class="sv-jumbo" />
+              <text x="160" y="25" class="sv-t sv-tw">token global Jumbo (largura J · D)</text>
+              <path d="M43 32v18M121 32v18M199 32v18M277 32v18" class="sv-arrow" />
+              <rect x="10" y="52" width="66" height="20" rx="3" class="sv-sub" />
+              <rect x="88" y="52" width="66" height="20" rx="3" class="sv-sub" />
+              <rect x="166" y="52" width="66" height="20" rx="3" class="sv-sub" />
+              <rect x="244" y="52" width="66" height="20" rx="3" class="sv-sub" />
+              <text x="160" y="66" class="sv-t sv-tw">J subtokens (D) + N patches → MHSA</text>
+              <path d="M43 72v18M121 72v18M199 72v18M277 72v18" class="sv-arrow" />
+              <rect x="10" y="92" width="300" height="24" rx="4" class="sv-ffn" />
+              <text x="160" y="108" class="sv-t">reagrupado (J · D) → FFN compartilhada</text>
+              <text x="160" y="136" class="sv-t sv-small">compartilhada entre camadas: amplia a capacidade global</text>
+              <text x="160" y="149" class="sv-t sv-small">em modelos compactos (pico, nano, tiny)</text>
+            </svg>
+            <p>Token global <strong>assimétrico</strong> (J·D), fatiado em <strong>J subtokens</strong> na <em>MHSA</em>
+              e reagrupado na <strong>FFN compartilhada entre camadas</strong> para ampliar a representação global sem
+              elevar o custo de atenção.</p>
+          </article>
+
+          <article class="ref-card frag" data-step="2">
+            <header><span class="ref-num">2</span>
+              <div>
+                <h3>FG-CCDB / MST</h3>
+                <p class="venue">ICLR 2026</p>
+              </div>
+            </header>
+            <svg viewBox="0 0 320 156" class="ref-svg" aria-label="Esquema do FG-CCDB/MST">
+              <rect x="10" y="18" width="84" height="46" rx="6" class="sv-box" />
+              <text x="52" y="38" class="sv-t">subconjunto</text><text x="52" y="53" class="sv-t sv-small">treino
+                inicial</text>
+              <path d="M96 41h24" class="sv-arrow" />
+              <g transform="translate(122,13)">
+                <rect width="56" height="56" rx="4" class="sv-box" />
+                <rect x="4" y="4" width="22" height="22" class="sv-cm1" />
+                <rect x="30" y="4" width="22" height="22" class="sv-cm2" />
+                <rect x="4" y="30" width="22" height="22" class="sv-cm2" />
+                <rect x="30" y="30" width="22" height="22" class="sv-cm1" />
+              </g>
+              <text x="150" y="85" class="sv-t sv-small">matriz M[y, ŷ]</text>
+              <path d="M180 41h24" class="sv-arrow" />
+              <rect x="206" y="18" width="104" height="46" rx="6" class="sv-box sv-accent" />
+              <text x="258" y="38" class="sv-t">pesos w(y, ŷ)</text><text x="258" y="53" class="sv-t sv-small">∝ 1 /
+                M[y, ŷ]</text>
+              <text x="160" y="118" class="sv-t">estima grupos/erros sem rótulos de viés</text>
+              <text x="160" y="136" class="sv-t sv-small">repondera amostras de células sub-representadas</text>
+            </svg>
+            <p>Estima modos de viés <strong>sem rótulos manuais</strong>: um sobreajuste inicial gera uma <strong>matriz
+                de confusão discreta</strong> M[y, ŷ], definindo <strong>pesos de reponderação</strong> para o treino
+              balanceado.</p>
+          </article>
+
+          <article class="ref-card frag" data-step="3">
+            <header><span class="ref-num">3</span>
+              <div>
+                <h3>PCNN + FAISS</h3>
+                <p class="venue">ICLR 2026</p>
+              </div>
+            </header>
+            <svg viewBox="0 0 320 156" class="ref-svg" aria-label="Esquema do PCNN e FAISS">
+              <rect x="10" y="18" width="54" height="44" rx="6" class="sv-box" /><text x="37" y="44"
+                class="sv-t">C(x)</text>
+              <path d="M66 40h20" class="sv-arrow" />
+              <rect x="88" y="18" width="104" height="44" rx="6" class="sv-box" /><text x="140" y="37"
+                class="sv-t">Índice FAISS</text><text x="140" y="52" class="sv-t sv-small">busca L2 em Top-K</text>
+              <path d="M194 40h20" class="sv-arrow" />
+              <rect x="216" y="18" width="94" height="44" rx="6" class="sv-box sv-warn" /><text x="263" y="37"
+                class="sv-t">comparador S</text><text x="263" y="52" class="sv-t sv-small">rede treinada</text>
+              <text x="160" y="96" class="sv-t sv-big">p(c) ∝ C(x,c) × S(x, nn<tspan baseline-shift="sub"
+                  font-size="11">c</tspan>)</text>
+              <text x="160" y="124" class="sv-t sv-small">FAISS indexa os vetores de treino para recuperar nn<tspan
+                  baseline-shift="sub" font-size="9">c</tspan></text>
+              <text x="160" y="140" class="sv-t sv-small">sem varredura exaustiva em todas as amostras</text>
+            </svg>
+            <p>O índice <code>FAISS</code> organiza os vetores de referência para recuperar vizinhos
+              <strong>nn<sub>c</sub></strong> nas classes Top-K com rapidez; o <strong>comparador neural S</strong>
+              (treinado) repondera C(x, c).</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- ===================== SLIDE 3 — PROPOSTA E RESULTADOS ===================== -->
+      <section class="slide" data-steps="8" id="s3">
+        <h2 class="slide-title"><span class="num">3</span> Proposta: <span class="mono">C × NCD</span> e Resultados</h2>
+        <div class="s3-grid">
+          <div class="pipe-wrap">
+            <svg id="pipeSvg" class="pipe-svg" viewBox="0 0 560 532" aria-label="Animação do pipeline C × NCD"></svg>
+            <p class="pipe-caption" id="pipeCaption">Pipeline <span class="mono">C × NCD</span>: do codificador à
+              reponderação por compressão.</p>
+          </div>
+          <div class="results-wrap">
+            <div class="results-placeholder" id="resPlaceholder">
+              <p>Pipeline em 6 passos → depois, resultados reais dos CSVs consolidados<br /><small>(Jumbo · Scratch ·
+                  Segmented)</small></p>
+            </div>
+            <div class="results-panel" id="resPanel">
+              <div class="regime-tabs">
+                <span class="regime-tag" id="regimeTag">Regime <code>none</code> — sem reponderação</span>
+              </div>
+              <div class="chart-box main"><canvas id="chartS3Main"></canvas></div>
+              <div class="chart-box sub"><canvas id="chartS3Sub"></canvas></div>
+              <div class="insights" id="s3Insights"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================== SLIDE 4 — CONCLUSÕES ===================== -->
+      <section class="slide" data-steps="4" id="s4">
+        <h2 class="slide-title"><span class="num">4</span> Conclusões e Repositório</h2>
+        <div class="concl-grid">
+          <article class="concl frag" data-step="1">
+            <h3><span class="cn">1</span> <span class="mono">C × NCD</span> vence <span
+                class="mono">S<sub>frozen</sub></span> sem treino extra</h3>
+            <ul class="concl-list">
+              <li>Em <code>none</code> (Jumbo/<code>Scratch</code>), supera <span class="mono">C ×
+                  S<sub>frozen</sub></span> (<b data-metric="ncd_vs_frozen_range"></b>) e a base <span
+                  class="mono">C</span> (<b data-metric="ncd_vs_c_range"></b>).</li>
+              <li><strong>0 parâmetros treináveis extras</strong> e baixa latência: <b data-metric="ncd_time_range"></b>
+                contra <b data-metric="frozen_time_range"></b> de <span class="mono">S<sub>frozen</sub></span>.</li>
+            </ul>
+          </article>
+          <article class="concl frag" data-step="2">
+            <h3><span class="cn">2</span> Compromisso com <span class="mono">S<sub>finetuned</sub></span></h3>
+            <ul class="concl-list">
+              <li><span class="mono">C × S<sub>finetuned</sub></span> obtém o maior Top-1 (<b
+                  data-metric="ft_none_range"></b> em <code>none</code>) ao ajustar pares na tarefa.</li>
+              <li>Exige <strong>treino adicional</strong> do comparador e maior tempo de <em>re-ranking</em> (<b
+                  data-metric="ft_time_range"></b>, ≈ <b data-metric="ft_vs_ncd_factor"></b> mais lento que NCD).</li>
+            </ul>
+          </article>
+          <article class="concl frag" data-step="3">
+            <h3><span class="cn">3</span> Limites observados: <span class="mono">mst</span>, escala e segmentação</h3>
+            <ul class="concl-list">
+              <li><code>mst</code> eleva <em>C. capitata</em> (<b data-metric="mst_cc_range"></b>), mas penaliza a base
+                <span class="mono">C</span> e <em>A. fraterculus</em> em <strong>975</strong> micrografias.</li>
+              <li><code>ViT-Tiny</code> (<b data-metric="vit_seg_none_c"></b> → <b data-metric="vit_seg_none_ncd"></b>)
+                supera o Jumbo do zero; <code>Pretrained</code>/<code>ResNet-18</code> saturam (<b
+                  data-metric="saturation_range"></b>); <code>Unsegmented</code> colapsa (<b
+                  data-metric="unseg_c"></b>).</li>
+            </ul>
+          </article>
+          <article class="concl frag concl-next" data-step="4">
+            <div>
+              <h3><span class="cn">4</span> Próximos passos</h3>
+              <ul class="concl-list">
+                <li>Calibração adaptativa de <i>k</i> e da afinidade A<sub>NCD</sub>.</li>
+                <li>Validação de explicabilidade humano-IA com taxonomistas.</li>
+                <li>Expansão taxonômica e normalização óptica na captura.</li>
+              </ul>
+            </div>
+            <div class="qr-mini">
+              <img src="assets/qr_repo.svg" alt="QR Code do repositório" />
+              <small>Repositório</small>
+            </div>
+          </article>
+        </div>
+        <p class="thanks frag" data-step="4">Obrigado! · Perguntas → <button class="link-btn" data-goto="5">Parte 5 /
+            Apêndice Estendido</button></p>
+      </section>
+
+      <!-- ===================== PARTE 5 — APÊNDICE TÉCNICO ESTENDIDO ===================== -->
+      <section class="slide slide-appendix" data-steps="0" id="s5">
+        <h2 class="slide-title"><span class="num num-alt">5</span> Parte 5 / Apêndice Técnico Estendido <small>—
+            aprofundamento metodológico e resultados</small></h2>
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="a1" role="tab">1 · Jumbo Token</button>
+          <button class="tab" data-tab="a2" role="tab">2 · FG-CCDB / MST</button>
+          <button class="tab" data-tab="a3" role="tab">3 · PCNN + FAISS + S</button>
+          <button class="tab" data-tab="a4" role="tab">4 · Proposta C × NCD</button>
+          <button class="tab" data-tab="a5" role="tab">Dados (CSVs)</button>
+        </div>
+
+        <!-- Módulo 1 — Jumbo Token -->
+        <div class="tab-panel active" id="a1">
+          <div class="ap-module">
+            <div class="ap-body ap-body-wide">
+              <div class="ap-visual">
+                <svg id="jumboSvg" viewBox="0 0 640 470"
+                  aria-label="Diagrama da arquitetura ViT+Jumbo (Fuller et al., ICLR 2026)"></svg>
+              </div>
+              <div class="ap-text">
+                <h3>Módulo 1 — Jumbo Token <small>(Fuller et al., ICLR 2026)</small></h3>
+                <ol class="steps-list">
+                  <li><strong>Entrada assimétrica:</strong> <i>N</i> <em>patch tokens</em> (<i>N</i> × <i>D</i>)
+                    somam-se a 1 token global largo <strong>Jumbo</strong> (1 × <i>J</i>·<i>D</i>), substituindo o
+                    <code>[CLS]</code>.</li>
+                  <li><strong>Split (canais) → MHSA:</strong> o Jumbo é fatiado em <i>J</i> subtokens (1 ×
+                    <i>J</i>·<i>D</i> → <i>J</i> × <i>D</i>) e concatenado na sequência com os <i>N</i> patches —
+                    formando (<i>N</i> + <i>J</i>) × <i>D</i> para a <strong>MHSA</strong> padrão (largura uniforme
+                    <i>D</i>).</li>
+                  <li><strong>Concat (canais):</strong> após a atenção, os <i>J</i> subtokens são separados dos patches
+                    e reagrupados ao longo dos canais (<i>J</i> × <i>D</i> → 1 × <i>J</i>·<i>D</i>).</li>
+                  <li><strong>Jumbo FFN compartilhada:</strong> o token Jumbo passa pela sua própria <strong>Jumbo
+                      FFN</strong> (pesos compartilhados entre todas as <i>L</i> camadas para economizar memória),
+                    enquanto os patches seguem pela FFN padrão.</li>
+                  <li><strong>Cabeça de classificação:</strong> ao final das <i>L</i> camadas, o vetor global final
+                    <strong>z</strong> ∈ ℝ<sup><i>J</i>·<i>D</i></sup> é projetado linearmente nos logits das classes
+                    (ℝ<sup><i>J</i>·<i>D</i></sup> → ℝ<sup><i>C</i></sup>).</li>
+                </ol>
+                <div class="slider-row">
+                  <label for="jSlider">Subtokens <strong>J</strong>: <b id="jVal">4</b></label>
+                  <input type="range" id="jSlider" min="2" max="6" value="4" />
+                  <span class="note">Largura global = <b id="jWidthLbl">4 · D</b></span>
+                </div>
+                <p class="note">Escalas compactas avaliadas: <code>pico</code> (<i>D</i> = 96), <code>nano</code>
+                  (<i>D</i> = 128) e <code>tiny</code> (<i>D</i> = 192), todas com 12 camadas.</p>
+              </div>
+            </div>
+            <div class="ap-apply">
+              <strong>Como se aplica ao meu projeto:</strong>
+              <span>Empregado como codificador base <strong>C</strong> nas escalas <code>pico</code> (<i>D</i>=96),
+                <code>nano</code> (<i>D</i>=128) e <code>tiny</code> (<i>D</i>=192) sobre as 975 micrografias
+                segmentadas; após congelar C, desconectamos a cabeça linear e extraímos o vetor latente global
+                <strong>z</strong> para o <em>re-ranking</em> com NCD.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Módulo 2 — FG-CCDB / MST -->
+        <div class="tab-panel" id="a2">
+          <div class="ap-module">
+            <div class="ap-body ap-body-wide">
+              <div class="ap-visual">
+                <svg id="mstSvg" viewBox="0 0 640 470"
+                  aria-label="Diagrama FG-CCDB / MST (Zhao e Zhang, ICLR 2026)"></svg>
+              </div>
+              <div class="ap-text">
+                <h3>Módulo 2 — FG-CCDB / MST <small>(Zhao &amp; Zhang, ICLR 2026)</small></h3>
+                <ol class="steps-list">
+                  <li><strong>Estágio 1 — MST:</strong> treina-se <i>f</i><sub>θ<sub>1</sub></sub> via ERM em γ = 10%
+                    dos dados; selecionam-se os top β = 50% mais confiantes por classe (𝒟<sub>1</sub>′, filtrando
+                    minoritários) para treinar <i>f</i><sub>θ<sub>2</sub></sub> e gerar rótulos de viés <i>s</i>.</li>
+                  <li><strong>Estágio 2 — Matriz <i>M</i>:</strong> combina-se (<i>s</i>, <i>y</i>) na matriz de
+                    confusão dura <i>M</i> ∈ ℝ<sup><i>C</i>×<i>C</i></sup> (diagonal = modos alinhados ao viés; fora da
+                    diagonal = modos minoritários em conflito).</li>
+                  <li><strong>Pesos FG-CCDB:</strong> de <i>J</i><sub><i>i,j</i></sub> =
+                    <i>M</i><sub><i>i,j</i></sub>/<i>N</i>, condicional <i>P</i><sub>:,<i>j</i></sub> e marginal
+                    <i>q</i>, obtêm-se <i>W</i><sub><i>i,j</i></sub> =
+                    <i>q</i><sub><i>i</i></sub>/<i>P</i><sub><i>i,j</i></sub> e o peso por amostra
+                    <i>w</i><sub><i>i,j</i></sub> = <i>W</i><sub><i>i,j</i></sub>/<i>M</i><sub><i>i,j</i></sub> aplicado
+                    via <code>WeightedRandomSampler</code>.</li>
+                </ol>
+                <div class="chart-box ap-chart-sm"><canvas id="chartMstClass"></canvas></div>
+                <p class="note" id="mstNote"></p>
+              </div>
+            </div>
+            <div class="ap-apply">
+              <strong>Como se aplica ao meu projeto:</strong>
+              <span>Avaliado como regime <code>mst</code> frente ao treino padrão <code>none</code> para tratar o
+                desbalanceamento (689 <em>A. fraterculus</em> vs. 286 <em>C. capitata</em>) e artefatos ópticos sem
+                rótulos manuais de viés — revelando o compromisso entre elevar <em>C. capitata</em> e preservar <em>A.
+                  fraterculus</em> e a base C.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Módulo 3 — PCNN + FAISS + Comparador S -->
+        <div class="tab-panel" id="a3">
+          <div class="ap-module">
+            <div class="ap-body ap-body-wide">
+              <div class="ap-visual">
+                <svg id="pcnnSvg" viewBox="0 0 640 470"
+                  aria-label="Diagrama PCNN + FAISS + Comparador S (Nguyen et al., ICLR 2026)"></svg>
+              </div>
+              <div class="ap-text">
+                <h3>Módulo 3 — PCNN + FAISS + Comparador S <small>(Nguyen et al., ICLR 2026)</small></h3>
+                <ol class="steps-list">
+                  <li><strong>Classes Top-K e FAISS:</strong> o classificador congelado <i>C</i>(<i>x</i>) aponta as
+                    classes prováveis; o índice <code>FAISS</code> (<code>IndexFlatL2</code>) recupera o vizinho mais
+                    próximo <i>nn</i><sub><i>c</i></sub> de cada classe candidata no treino.</li>
+                  <li><strong>Comparador neural S:</strong> rede estilo CrossViT (extrator <i>f</i>, MHSA,
+                    Cross-Attention e MLP de 4 camadas + sigmoide) treinada contrastivamente com pares positivos e
+                    <em>hard negatives</em> das classes Top-<i>Q</i>.</li>
+                  <li><strong>Produto de Especialistas:</strong> <i>C</i>(<i>x</i>, <i>c</i>) × <i>S</i>(<i>x</i>,
+                    <i>nn</i><sub><i>c</i></sub>) reordena as classes e exibe exemplos contrastivos ao especialista.
+                  </li>
+                </ol>
+                <div class="chart-box ap-chart-sm"><canvas id="chartCost"></canvas></div>
+                <p class="note" id="pcnnNote"></p>
+              </div>
+            </div>
+            <div class="ap-apply">
+              <strong>Como se aplica ao meu projeto:</strong>
+              <span>Fornece a recuperação rápida via <code>FAISS</code> (<code>IndexFlatL2</code>) e o Produto de
+                Especialistas; porém, treinar e consultar o comparador neural <strong>S</strong> eleva o custo e a
+                latência (<b data-metric="s_all_time_range"></b>), motivando sua substituição por NCD.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Módulo 4 — Proposta C × NCD -->
+        <div class="tab-panel" id="a4">
+          <div class="ap-module">
+            <div class="ap-body ap-body-4">
+              <div class="ap-visual">
+                <svg id="pipeSvgExt" class="pipe-svg" viewBox="0 0 560 532"
+                  aria-label="Pipeline completo C × NCD"></svg>
+                <div class="anim-ctrl">
+                  <button id="extPrev" class="btn">◀ Anterior</button>
+                  <button id="extPlay" class="btn btn-accent">▶ Reproduzir</button>
+                  <button id="extNext" class="btn">Próximo ▶</button>
+                  <span id="extStepLbl" class="step-lbl">Passo 6/6</span>
+                </div>
+              </div>
+              <div class="ap-text">
+                <h3>Módulo 4 — Proposta do Projeto: <span class="mono">C × NCD</span></h3>
+                <div id="extExplain" class="ext-explain"></div>
+                <div class="formula-box">
+                  <div>u = q(z(x)), &nbsp; v = q(z(nn)) &nbsp;—&nbsp; q(·): discretização sem treino (SAX, Uniform,
+                    Ternary)</div>
+                  <div>NCD(x, nn) = [ Z(u ‖ v) − min(Z(u), Z(v)) ] / max(Z(u), Z(v)) &nbsp;—&nbsp; Z(·): bytes
+                    comprimidos</div>
+                  <div>ŝ(x, c) = C(x, c) · A<sub>NCD</sub>(x, nn<sub>c</sub>) &nbsp;—&nbsp; A<sub>NCD</sub> ∈ (0, 1]
+                    (<code>exp</code> / <code>linear</code>), 0 parâmetros extras</div>
+                </div>
+                <div class="ap-dual-charts">
+                  <div class="chart-box ap-chart-xs"><canvas id="chartPropAcc"></canvas></div>
+                  <div class="chart-box ap-chart-xs"><canvas id="chartPropLat"></canvas></div>
+                </div>
+              </div>
+            </div>
+            <div class="ap-apply ap-apply-accent">
+              <strong>Síntese da Contribuição no Projeto:</strong>
+              <span>Em <code>Jumbo</code> (<code>pico</code>, <code>nano</code>, <code>tiny</code>) sob
+                <code>none</code>, <span class="mono">C × NCD</span> entrega <strong>+2,02 a +5,56 p.p.</strong> sobre a
+                base C e supera <span class="mono">C × S<sub>frozen</sub></span> sem parâmetros treináveis adicionais,
+                respondendo em <strong>0,04–0,10 s</strong> contra segundos do comparador neural.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dados -->
+        <div class="tab-panel" id="a5">
+          <div class="data-ctrl">
+            <label>Arquivo:
+              <select id="dsSel">
+                <option value="best">consolidated_best_per_exp.csv</option>
+                <option value="top3">consolidated_top3_ncd_per_exp.csv</option>
+              </select>
+            </label>
+            <label>Filtro: <input type="search" id="dsFilter" placeholder="ex.: jumbo none NCD" /></label>
+            <span id="dsCount" class="note"></span>
+          </div>
+          <div id="dsTable" class="table-wrap"></div>
+        </div>
+
+        <p class="appendix-back"><button class="btn" data-goto="4">← Voltar às Conclusões</button> <button class="btn"
+            data-goto="0">⟲ Capa</button></p>
+      </section>
+
+    </div>
+  </main>
+
+  <!-- ===================== RODAPÉ / CONTROLES ===================== -->
+  <footer class="controls">
+    <button id="btnPrev" class="btn" aria-label="Anterior">◀</button>
+    <div class="progress">
+      <div id="progressBar"></div>
+    </div>
+    <span id="slideLbl" class="slide-lbl">Capa</span>
+    <button id="btnNext" class="btn btn-accent" aria-label="Próximo">▶</button>
+    <button id="btnFull" class="btn" title="Tela cheia (F)">⛶</button>
+  </footer>
+
+  <script src="vendor/chart.umd.min.js"></script>
+  <script src="app.js"></script>
+</body>
+
+</html>

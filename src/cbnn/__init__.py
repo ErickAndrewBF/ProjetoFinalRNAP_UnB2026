@@ -29,6 +29,14 @@ from typing import Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
 
+from .sequentials import (
+    AbstractSequential,
+    DamerauLevenshteinSequential,
+    JaroWinklerSequential,
+    LevenshteinSequential,
+    SimonWhiteSequential,
+)
+
 from .compressors import (
     BaseCompressor,
     BrotliCompressor,
@@ -72,6 +80,10 @@ EXPECTED_COMPRESSORS: Tuple[str, ...] = (
     "snappy",
     "zlib",
     "zstd",
+    "damerau_levenshtein",
+    "jaro_winkler",
+    "levenshtein",
+    "simon_white",
 )
 
 COMPRESSOR_REGISTRY: Dict[str, Type[BaseCompressor]] = {
@@ -92,6 +104,10 @@ COMPRESSOR_REGISTRY: Dict[str, Type[BaseCompressor]] = {
     "snappy": SnappyCompressor,
     "zlib": ZlibCompressor,
     "zstd": ZstdCompressor,
+    "damerau_levenshtein": DamerauLevenshteinSequential,
+    "jaro_winkler": JaroWinklerSequential,
+    "levenshtein": LevenshteinSequential,
+    "simon_white": SimonWhiteSequential,
 }
 
 AVAILABLE_COMPRESSORS: Tuple[str, ...] = tuple(sorted(COMPRESSOR_REGISTRY.keys()))
@@ -438,6 +454,11 @@ __all__ = [
     "SnappyCompressor",
     "ZlibCompressor",
     "ZstdCompressor",
+    "AbstractSequential",
+    "DamerauLevenshteinSequential",
+    "JaroWinklerSequential",
+    "LevenshteinSequential",
+    "SimonWhiteSequential",
     "aggregate_strings",
     "compute_compression_distances",
     "concatenate_with_space",
